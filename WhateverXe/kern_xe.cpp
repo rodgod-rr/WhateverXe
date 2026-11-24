@@ -16280,6 +16280,7 @@ static mach_vm_address_t g15OrgCheckProgress=0;static uint32_t g15UnstickMask=0;
 static mach_vm_address_t g15OrgEventTimeout=0,g15FinishStamp=0;
 static const uint8_t *g15StampLUT=nullptr,*g15StampLUTSCI=nullptr;
 static bool g15StampBanOff=false;
+static bool g15BBDumpOff=false;
 struct G15StampLoop {uint32_t n;uint64_t t;};
 static G15StampLoop g15StampLoop[64];
 static volatile uint32_t g15StampBanN=0,g15StampBanLastIdx=UINT32_MAX,g15StampBanLastType=0,g15StampBanSeen=0;
@@ -16409,6 +16410,7 @@ bool XE::installTGLCSB12(KernelPatcher &patcher,size_t index,mach_vm_address_t a
   { // G15 (24/11): fim do loop de reset com o motor parado (ver g15OrgEventTimeout). As tabelas indice -> motor sao locais:
     // lidas dos dois LEA do proprio eventTimeout (16.0.0: +0x3B lea rsi,LUT_SCI; +0x45 lea rbx,LUT), conferidos byte a byte.
    g15StampBanOff=checkKernelArgument("-wex-g15-stampban-off");
+   g15BBDumpOff=checkKernelArgument("-wex-g15-bbdump-off");
    const auto et=patcher.solveSymbol<mach_vm_address_t>(index,"__ZN19IGAccelEventMachine12eventTimeoutEi",address,size);patcher.clearError();
    const auto fs=patcher.solveSymbol<mach_vm_address_t>(index,"__ZN19IGAccelEventMachine11finishStampEij",address,size);patcher.clearError();
    bool sok=false;
@@ -16714,6 +16716,64 @@ static void g15LogHist(const char *tag,uint32_t n) {
   }
  }
 }
+// G15 (24/11): despejo do lote no hang do RCS (Wa_1606932921: PIPE_CONTROL com bits de 3D em modo GPGPU?). O relatorio da
+// Apple nao traz o lote (memoria do app). Aqui: ACTHD (onde o CS parou), raiz da ppGTT do contexto residente (RING_PDP0 do
+// RCS, 0x2270/0x2274 = PML4 em 48 bits), passeio de 4 niveis (PDPE b7 = 1G, PDE b7 = 2M, PDE b11 = PT de 64K: entradas a
+// cada 16), e leitura fisica por IOMemoryDescriptor (so leitura). Grava 160 dwords (0x240 bytes antes do ACTHD, 0x40 depois)
+// e decodifica cada PIPE_CONTROL (0x7a0000xx) e PIPELINE_SELECT (0x6904xxxx) achado. -wex-g15-bbdump-off desliga.
+static bool g15PhysRead64(uint64_t pa,uint64_t &v) {
+ if(!pa || (pa&7) || pa>=(1ULL<<46))return false;
+ IOMemoryDescriptor *md=IOMemoryDescriptor::withPhysicalAddress(static_cast<IOPhysicalAddress>(pa&~0xFFFULL),4096,kIODirectionIn);
+ if(!md)return false;
+ IOMemoryMap *m=md->createMappingInTask(kernel_task,0,kIOMapAnywhere|kIOMapReadOnly|kIOMapDefaultCache);
+ md->release();if(!m)return false;
+ v=*reinterpret_cast<volatile uint64_t *>(m->getVirtualAddress()+(pa&0xFFF));m->release();return true;
+}
+static bool g15PpgttWalk(uint64_t pml4,uint64_t va,uint64_t &pa) {
+ const uint64_t M=0x0000FFFFFFFFF000ULL;uint64_t e;
+ if(!g15PhysRead64((pml4&M)+((va>>39)&511)*8,e) || !(e&1))return false;
+ if(!g15PhysRead64((e&M)+((va>>30)&511)*8,e) || !(e&1))return false;
+ if(e&0x80){pa=(e&0x0000FFFFC0000000ULL)+(va&0x3FFFFFFFULL);return true;}
+ if(!g15PhysRead64((e&M)+((va>>21)&511)*8,e) || !(e&1))return false;
+ if(e&0x80){pa=(e&0x0000FFFFFFE00000ULL)+(va&0x1FFFFFULL);return true;}
+ const bool ips=(e&0x800)!=0;
+ uint32_t idx=(va>>12)&511;if(ips)idx&=~15U;
+ if(!g15PhysRead64((e&M)+idx*8,e) || !(e&1))return false;
+ pa=ips?(e&0x0000FFFFFFFF0000ULL)+(va&0xFFFFULL):(e&M)+(va&0xFFFULL);return true;
+}
+static void g15DumpBatch(volatile uint8_t *bar,uint32_t base,const char *tag,uint32_t n) {
+ auto rd=[&](uint32_t r){return *reinterpret_cast<volatile uint32_t *>(bar+r);};
+ const uint64_t acthd=((static_cast<uint64_t>(rd(base+0x5C))<<32)|rd(base+0x74))&~3ULL;
+ const uint64_t pml4=(static_cast<uint64_t>(rd(base+0x274))<<32)|rd(base+0x270);
+ const uint32_t bbst=rd(base+0x110);
+ g15Logf("G15-bb %s #%u acthd=%llx pdp0=%llx bbstate=%x\n",tag,n,acthd,pml4,bbst);
+ if(!acthd || !pml4 || !(bbst&0x20))return;   // so quando o CS esta dentro de um lote (BB_STATE b5 = ppGTT)
+ static uint32_t dw[160];const uint64_t from=acthd-0x240;unsigned got=0;uint64_t lastPage=~0ULL,pageBase=0;
+ for(unsigned i=0;i<160;i+=2) {
+  const uint64_t va=from+i*4;
+  if((va&~0xFFFULL)!=lastPage){lastPage=va&~0xFFFULL;if(!g15PpgttWalk(pml4,lastPage,pageBase)){pageBase=0;}}
+  uint64_t q=0;
+  if(pageBase && g15PhysRead64(pageBase+(va&0xFFF),q)){dw[i]=static_cast<uint32_t>(q);dw[i+1]=static_cast<uint32_t>(q>>32);got+=2;}
+  else dw[i]=dw[i+1]=0xDEADDEAD;
+ }
+ g15Logf("G15-bb %s #%u lote %llx..%llx lidos=%u (ACTHD = dword 144)\n",tag,n,from,from+160*4,got);
+ for(unsigned i=0;i<160;i+=8)
+  g15Logf("G15-bb %03u: %08x %08x %08x %08x %08x %08x %08x %08x\n",i,dw[i],dw[i+1],dw[i+2],dw[i+3],dw[i+4],dw[i+5],dw[i+6],dw[i+7]);
+ static const char *bad[]={"DepthFlush",nullptr,nullptr,nullptr,"VFInv",nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,
+  "RTFlush","DepthStall",nullptr,nullptr,nullptr,"PSDSync",nullptr,"SnapReset",nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,
+  nullptr,nullptr,"TileFlush",nullptr,nullptr,nullptr};
+ for(unsigned i=0;i+1<160;++i) {
+  if((dw[i]&0xFFFFFF00U)==0x7A000000U && (dw[i]&0xFF)==4) {
+   char b[96];size_t u=0;b[0]=0;
+   for(unsigned k=0;k<32;++k)if(bad[k] && (dw[i+1]>>k&1))u+=snprintf(b+u,sizeof(b)-u,"%s ",bad[k]);
+   if(dw[i+1]&2)u+=snprintf(b+u,sizeof(b)-u,"PixScoreboard ");
+   g15Logf("G15-bb PIPE_CONTROL @%u dw0=%x dw1=%x post=%u csstall=%u proibidos-em-GPGPU: %s\n",i,dw[i],dw[i+1],(dw[i+1]>>14)&3,
+    (dw[i+1]>>20)&1,u?b:"nenhum");
+  } else if((dw[i]&0xFFFF0000U)==0x69040000U) {
+   g15Logf("G15-bb PIPELINE_SELECT @%u dw0=%x -> %s\n",i,dw[i],(dw[i]&3)==2?"GPGPU":(dw[i]&3)==0?"3D":"media");
+  }
+ }
+}
 static void g15LogSched(const char *tag,uint32_t n,uint32_t cs) {
  uint8_t *sched=nullptr,*owner=nullptr;volatile uint8_t *bar=nullptr;
  for(unsigned e=0;e<arrsize(tglCSBEngines);++e) {
@@ -16748,6 +16808,7 @@ static void g15LogSched(const char *tag,uint32_t n,uint32_t cs) {
   if(base==0x2000)g15Logf("G15-ctxwa %s #%u pares=%u bbptr=%x esperado=%x sampler=%x hiz=%x csc4=%x\n",tag,n,
    __atomic_load_n(&g15CtxWaPairs,__ATOMIC_RELAXED),rd(0x21C0),__atomic_load_n(&tglCPSCounts[3],__ATOMIC_RELAXED),
    rd(0xE18C),rd(0x7018),rd(0x7300));
+  if(base==0x2000 && tag[0]=='a' && n<=4 && !g15BBDumpOff)g15DumpBatch(io.bar,base,tag,n);
   {
    char line[420];size_t used=0;line[0]=0;
    for(unsigned i=0;i<TGLCSB::Capacity && used<sizeof(line);++i)
