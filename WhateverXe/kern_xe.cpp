@@ -16280,6 +16280,7 @@ static mach_vm_address_t g15OrgCheckProgress=0;static uint32_t g15UnstickMask=0;
 static mach_vm_address_t g15OrgEventTimeout=0,g15FinishStamp=0;
 static const uint8_t *g15StampLUT=nullptr,*g15StampLUTSCI=nullptr;
 static bool g15StampBanOff=false;
+static bool g15StampBanAct=false;
 static bool g15BBDumpOff=false;
 struct G15StampLoop {uint32_t n;uint64_t t;};
 static G15StampLoop g15StampLoop[64];
@@ -16411,6 +16412,7 @@ bool XE::installTGLCSB12(KernelPatcher &patcher,size_t index,mach_vm_address_t a
     // lidas dos dois LEA do proprio eventTimeout (16.0.0: +0x3B lea rsi,LUT_SCI; +0x45 lea rbx,LUT), conferidos byte a byte.
    g15StampBanOff=checkKernelArgument("-wex-g15-stampban-off");
    g15BBDumpOff=checkKernelArgument("-wex-g15-bbdump-off");
+   g15StampBanAct=checkKernelArgument("-wex-g15-stampban-act");
    const auto et=patcher.solveSymbol<mach_vm_address_t>(index,"__ZN19IGAccelEventMachine12eventTimeoutEi",address,size);patcher.clearError();
    const auto fs=patcher.solveSymbol<mach_vm_address_t>(index,"__ZN19IGAccelEventMachine11finishStampEij",address,size);patcher.clearError();
    bool sok=false;
@@ -16979,6 +16981,10 @@ static void *g15WrapEventTimeout(void *em,int idx) {
  // da maquina de eventos presa, e o finishStamp do IOAF2 pega a mesma trava (auto-deadlock, watchdog do WindowServer).
  // Agora so agenda: o finishStamp roda numa thread_call depois que o eventTimeout devolve e solta a trava.
  l.n=0;
+ // 24/11 13:05: o finishStamp tambem nao serve fora da trava: por dentro ele chama handleFinishChannelRestart ->
+ // restart_channel -> eventTimeout -> checkForProgress, que acessou um motor nulo (panic CR2 0x1c40). Por padrao so registra;
+ // a acao fica atras de -wex-g15-stampban-act (para testes).
+ if(!g15StampBanAct){g15Logf("G15-stampban idx=%d tipo=%u seria encerrado (so registro)\n",idx,type);g15LogFlush();return orig();}
  if(!g15StampCall || __sync_lock_test_and_set(&g15StampPendingIdx,static_cast<uint32_t>(idx)+1)) {g15LogFlush();return orig();}
  g15StampPendingEm=em;g15StampBanLastIdx=static_cast<uint32_t>(idx);g15StampBanLastType=type;
  thread_call_enter(g15StampCall);
