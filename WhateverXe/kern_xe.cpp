@@ -16269,6 +16269,21 @@ static volatile uint64_t g15WillSleepN=0,g15DidWakeN=0,g15ResetWakeN=0,g15WillSl
 static void g15SnapAll(unsigned phase);
 static void g15SaveActive();
 static mach_vm_address_t g15OrgCheckProgress=0;static uint32_t g15UnstickMask=0;
+// G15 (24/11, b00t0x/WhateverXe#200, gupaixao em #44): loop de reset com o motor PARADO. Depois de um hang real a Apple
+// fica com um stamp que ninguem mais escreve (o trabalho morreu no reset); o eventTimeout desse indice volta a cada ~5 s,
+// alterna GPURestartSkipped e reset real, e nunca acaba: video engasga a cada reset e o desmonte do app (contextStop ->
+// finishEvent -> waitForStamp) segura o IOAccel ate o watchdog do WindowServer (24/11 12:04). Regra: o MESMO indice com
+// eventTimeout 3 vezes seguidas (cada uma ate 15 s da anterior) e o anel do motor dele vazio pelo MMIO (HEAD == TAIL) nas
+// 3 -> IGAccelEventMachine::finishStamp(idx, 0x2b) (a primitiva que a propria Intel usa para encerrar os stamps de um
+// canal, motivo 0x2b como no PAVP) e devolve "sem canal" (sem parar o motor nem GDRST). Mesmas excecoes do eventTimeout
+// original (faixa de stamps do display e simulacao). -wex-g15-stampban-off desliga. Registro G15StampBan e log G15-stampban.
+static mach_vm_address_t g15OrgEventTimeout=0,g15FinishStamp=0;
+static const uint8_t *g15StampLUT=nullptr,*g15StampLUTSCI=nullptr;
+static bool g15StampBanOff=false;
+struct G15StampLoop {uint32_t n;uint64_t t;};
+static G15StampLoop g15StampLoop[64];
+static volatile uint32_t g15StampBanN=0,g15StampBanLastIdx=UINT32_MAX,g15StampBanLastType=0,g15StampBanSeen=0;
+static void *g15WrapEventTimeout(void *em,int idx);
 // G15 (16/11): reset do CCS junto com o do RCS (ver g15WrapResetEngine).
 static mach_vm_address_t g15OrgResetEngine=0,g15GetDefaultReset=0,g15StreamerReset=0;static bool g15CcsResetOff=false;
 static volatile uint32_t g15CcsResetN=0;static bool g15WrapResetEngine(void *ring,void *ctx);
@@ -16389,6 +16404,26 @@ bool XE::installTGLCSB12(KernelPatcher &patcher,size_t index,mach_vm_address_t a
   // candidatos por mascara (boot-arg wexg15unstick; 0 = so registra). Ver g15WrapCheckProgress.
   KernelPatcher::RouteRequest g15p[] {{"__ZN12IGScheduler516checkForProgressE10IGHwCsType",g15WrapCheckProgress,g15OrgCheckProgress}};
   const bool pok=patcher.routeMultiple(index,g15p,1,address,size);patcher.clearError();
+  { // G15 (24/11): fim do loop de reset com o motor parado (ver g15OrgEventTimeout). As tabelas indice -> motor sao locais:
+    // lidas dos dois LEA do proprio eventTimeout (16.0.0: +0x3B lea rsi,LUT_SCI; +0x45 lea rbx,LUT), conferidos byte a byte.
+   g15StampBanOff=checkKernelArgument("-wex-g15-stampban-off");
+   const auto et=patcher.solveSymbol<mach_vm_address_t>(index,"__ZN19IGAccelEventMachine12eventTimeoutEi",address,size);patcher.clearError();
+   const auto fs=patcher.solveSymbol<mach_vm_address_t>(index,"__ZN19IGAccelEventMachine11finishStampEij",address,size);patcher.clearError();
+   bool sok=false;
+   if(!g15StampBanOff && et && fs) {
+    auto p=reinterpret_cast<const uint8_t *>(et);
+    static const uint8_t head[]={0x55,0x48,0x89,0xE5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53};
+    if(!memcmp(p,head,sizeof(head)) && p[0x3B]==0x48 && p[0x3C]==0x8D && p[0x3D]==0x35 && p[0x45]==0x48 && p[0x46]==0x8D && p[0x47]==0x1D &&
+       p[0x63]==0x44 && p[0x64]==0x0F && p[0x65]==0xB6 && p[0x66]==0x3B) {   // +0x63: movzbl (%rbx),%r15d (le a tabela)
+     int32_t r1,r2;memcpy(&r1,p+0x3E,4);memcpy(&r2,p+0x48,4);
+     g15StampLUTSCI=p+0x42+r1;g15StampLUT=p+0x4C+r2;g15FinishStamp=fs;
+     KernelPatcher::RouteRequest g15e[] {{"__ZN19IGAccelEventMachine12eventTimeoutEi",g15WrapEventTimeout,g15OrgEventTimeout}};
+     sok=patcher.routeMultiple(index,g15e,1,address,size);patcher.clearError();
+     if(!sok)g15FinishStamp=0;
+    }
+   }
+   IORegistryEntry::getRegistryRoot()->setProperty("G15StampBanReady",sok);
+  }
   PE_parse_boot_argn("wexg15unstick",&g15UnstickMask,sizeof(g15UnstickMask));
   // G15 (16/11): o reset do RCS zera tambem o CCS; ver g15WrapResetEngine. -wex-g15-ccsreset-off desliga.
   g15CcsResetOff=checkKernelArgument("-wex-g15-ccsreset-off");
@@ -16838,8 +16873,50 @@ static int g15HangSysctl SYSCTL_HANDLER_ARGS {
  return 0;
 }
 SYSCTL_PROC(_debug,OID_AUTO,g15hang,CTLTYPE_INT|CTLFLAG_RW|CTLFLAG_ANYBODY|CTLFLAG_LOCKED,nullptr,0,g15HangSysctl,"I","");
+static int g15StampBanSysctl SYSCTL_HANDLER_ARGS {
+ (void)arg1;(void)arg2;char s[160];
+ snprintf(s,sizeof(s),"ready %d off %d | timeouts seen %u | ended %u | last idx %d type %u",g15FinishStamp!=0,g15StampBanOff,
+  g15StampBanSeen,g15StampBanN,static_cast<int>(g15StampBanLastIdx),g15StampBanLastType);
+ return sysctl_handle_string(oidp,s,0,req);
+}
+SYSCTL_PROC(_debug,OID_AUTO,g15stampban,CTLTYPE_STRING|CTLFLAG_RD|CTLFLAG_LOCKED,nullptr,0,g15StampBanSysctl,"A","");
 static void g15HangSysctlRegister() {
- static bool done=false;if(done)return;done=true;sysctl_register_oid(&sysctl__debug_g15hang);
+ static bool done=false;if(done)return;done=true;sysctl_register_oid(&sysctl__debug_g15hang);sysctl_register_oid(&sysctl__debug_g15stampban);
+}
+// Ver o comentario de g15OrgEventTimeout. Le so memoria do driver e HEAD/TAIL do anel (sem forcewake: o anel sobrevive ao RC6).
+static void *g15WrapEventTimeout(void *em,int idx) {
+ auto orig=[&]{return reinterpret_cast<void *(*)(void *,int)>(g15OrgEventTimeout)(em,idx);};
+ if(g15StampBanOff || !g15FinishStamp || !g15StampLUT || !g15StampLUTSCI || idx<0 || idx>=64 || !em)return orig();
+ auto accel=*reinterpret_cast<uint8_t **>(static_cast<uint8_t *>(em)+0x10);
+ if(!accel)return orig();
+ const int32_t lo=*reinterpret_cast<int32_t *>(accel+0x11A0),hi=*reinterpret_cast<int32_t *>(accel+0x11A4);
+ const uint64_t flags=*reinterpret_cast<uint64_t *>(accel+0x1190);
+ if((lo<=idx && idx<=hi) || (flags&0x20))return orig();
+ const unsigned type=((flags&0x18000)?g15StampLUTSCI:g15StampLUT)[idx];
+ auto sched=*reinterpret_cast<uint8_t **>(accel+0x1250);
+ auto streamer=(sched && type<6)?*reinterpret_cast<uint8_t **>(sched+0xCA0+type*8):nullptr;
+ bool idle=false;uint32_t head=0,tail=0;
+ for(unsigned e=0;e<6 && streamer;++e) {
+  if(tglCSBEngines[e].streamer!=streamer || !tglCSBEngines[e].hardwareReady)continue;
+  TGLCSBIO io(streamer,0);io.acquire();
+  if(!io.bar || !io.pointerReg)break;
+  const uint32_t base=io.pointerReg-0x3A0;
+  tail=*reinterpret_cast<volatile uint32_t *>(io.bar+base+0x30);head=*reinterpret_cast<volatile uint32_t *>(io.bar+base+0x34);
+  idle=(head&0x1FFFFC)==(tail&0x1FFFF8);break;
+ }
+ auto &l=g15StampLoop[idx];
+ const uint64_t now=mach_absolute_time();
+ __sync_add_and_fetch(&g15StampBanSeen,1);
+ if(!idle){l.n=0;return orig();}
+ l.n=(l.n && l.t && g15Since(l.t)<15000000ULL)?l.n+1:1;l.t=now;
+ g15Logf("G15-stampban idx=%d tipo=%u vezes=%u head=%x tail=%x\n",idx,type,l.n,head,tail);
+ if(l.n<3){g15LogFlush();return orig();}
+ l.n=0;
+ reinterpret_cast<uint32_t (*)(void *,int,uint32_t)>(g15FinishStamp)(em,idx,0x2b);
+ __sync_add_and_fetch(&g15StampBanN,1);g15StampBanLastIdx=static_cast<uint32_t>(idx);g15StampBanLastType=type;
+ g15Logf("G15-stampban idx=%d tipo=%u ENCERRADO (finishStamp 0x2b), sem reset; total=%u\n",idx,type,g15StampBanN);
+ g15LogFlush();
+ return nullptr;
 }
 static void g15LogResetState(void *resetStreamer) {
  g15ExecWakeRelease();
