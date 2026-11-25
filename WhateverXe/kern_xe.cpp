@@ -3955,6 +3955,14 @@ static int g15MeProbeSysctl SYSCTL_HANDLER_ARGS {
  (void)arg1;(void)arg2;int v=0;
  const int e=sysctl_handle_int(oidp,&v,0,req);
  if(e || !req->newptr)return e;
+ // 25/11: o getFirmwareMode so roda quando um app abre o ME; sem isso, busca o controlador no registro
+ if(!g15MeCtl) {
+  auto *m=IOService::serviceMatching("AppleIntelMEClientController");
+  if(m) {
+   auto *it=IOService::getMatchingServices(m);m->release();
+   if(it){if(auto *svc=OSDynamicCast(IOService,it->getNextObject()))g15MeCtl=svc;it->release();}
+  }
+ }
  auto *ctl=static_cast<OSObject *>(g15MeCtl);
  if(!g15OrgMeSend || !ctl)return ENODEV;
  auto *wl=OSDynamicCast(IOWorkLoop,*reinterpret_cast<OSObject **>(reinterpret_cast<uint8_t *>(ctl)+0x88));
