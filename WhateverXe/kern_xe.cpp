@@ -3932,23 +3932,67 @@ static bool g15MeFwWrap(void *ctl) {
 // Nada da Apple e alterado e nenhuma chave e tocada. sudo sysctl debug.g15meprobe=N; resultado em sysctl debug.g15me.
 //  1 = controle: o pedido da Apple (api 1.0, cmd 0x60009)      2 = o mesmo cmd 0x60009 declarando api 4.2
 //  3 = PXP42 INIT_SESSION (cmd 0x1e, sessao arb 0xf, modo heavy), igual ao i915      4 = api 4.2 com cmd inexistente 0x0
-struct G15MeProbe {uint32_t mode,ok,rlen;uint8_t req[24],resp[32];};
+// 25/11 (4a etapa, 0x1023): o modo 3 volta 0x1023. Antes de pedir a sessao o i915 liga KCR_INIT (0x320f0) bit 14
+// ALLOW_DISPLAY_ME_WRITES (kcr_pxp_enable) e depois espera KCR_SIP (0x32260) bit da sessao (0xf). MMIO direto pelo BAR
+// da GPU (xelpSelectedGPU, BAR 0x10), com forcewake GT+render num bit proprio (bit 7: a Apple usa os bits 0, 1 e 3).
+//  5 = so leitura: KCR_INIT, KCR_SIP, MOCS 0x4000 (conferencia: nunca e 0 com a GT acordada), acks do forcewake
+//  6 = liga o bit 14 do KCR_INIT, manda o INIT_SESSION do modo 3 e espera o SIP ate 100 ms; se o ME recusar, desliga o bit
+//  7 = limpeza: se o SIP tiver sessao, KCR_GLOBAL_TERMINATE (0x320f8)=1 e espera zerar; desliga o bit 14
+struct G15MeProbe {uint32_t mode,ok,rlen;uint8_t req[24],resp[32];uint32_t kcr[8];};
 static G15MeProbe g15MeProbeLog[8];static volatile uint32_t g15MeProbeN=0;
+static IOMemoryMap *g15KcrMap=nullptr;
+static volatile uint8_t *g15KcrBar() {
+ if(!g15KcrMap && xelpSelectedGPU) {
+  if(auto *m=xelpSelectedGPU->getDeviceMemoryWithRegister(0x10))g15KcrMap=m->map();
+ }
+ return g15KcrMap?reinterpret_cast<volatile uint8_t *>(g15KcrMap->getVirtualAddress()):nullptr;
+}
+static inline uint32_t g15KR(volatile uint8_t *b,uint32_t r){return *reinterpret_cast<volatile uint32_t *>(b+r);}
+static inline void g15KW(volatile uint8_t *b,uint32_t r,uint32_t v){*reinterpret_cast<volatile uint32_t *>(b+r)=v;(void)g15KR(b,r);}
+static bool g15KcrFw(volatile uint8_t *b,bool on) {
+ g15KW(b,0xA188,on?0x00800080:0x00800000);g15KW(b,0xA278,on?0x00800080:0x00800000);
+ if(!on)return true;
+ for(unsigned t=0;t<500;++t){if((g15KR(b,0x130044)&0x80) && (g15KR(b,0xD84)&0x80))return true;IODelay(100);}
+ return false;
+}
 static IOReturn g15MeProbeGated(OSObject *o,void *a0,void *,void *,void *) {
  const uint32_t mode=static_cast<uint32_t>(reinterpret_cast<uintptr_t>(a0));
  uint32_t req[6]={0};uint32_t len=16;
  switch(mode){
   case 1: req[0]=0x00010000;req[1]=0x60009;break;
   case 2: req[0]=0x00040002;req[1]=0x60009;break;
-  case 3: req[0]=0x00040002;req[1]=0x1e;req[3]=8;req[4]=2;req[5]=0xf;len=24;break;
+  case 3: case 6: req[0]=0x00040002;req[1]=0x1e;req[3]=8;req[4]=2;req[5]=0xf;len=24;break;
   case 4: req[0]=0x00040002;req[1]=0x0;break;
+  case 5: case 7: len=0;break;
   default: return kIOReturnBadArgument;
  }
- uint8_t resp[0x100];memset(resp,0,sizeof(resp));uint32_t rlen=sizeof(resp);
+ uint32_t kcr[8]={0};volatile uint8_t *b=nullptr;bool fw=false;
+ if(mode>=5) {
+  b=g15KcrBar();if(!b)return kIOReturnNotReady;
+  fw=g15KcrFw(b,true);
+  kcr[0]=g15KR(b,0x320f0);kcr[1]=g15KR(b,0x32260);kcr[2]=g15KR(b,0x4000);kcr[3]=fw;
+  if(mode==6)g15KW(b,0x320f0,0x40004000);
+  if(mode==7) {
+   if(g15KR(b,0x32260)){g15KW(b,0x320f8,1);for(unsigned t=0;t<1000 && g15KR(b,0x32260);++t)IODelay(100);}
+   g15KW(b,0x320f0,0x40000000);
+  }
+  kcr[4]=g15KR(b,0x320f0);
+ }
+ uint8_t resp[0x100];memset(resp,0,sizeof(resp));uint32_t rlen=sizeof(resp);bool ok=true;
  auto *ctl=reinterpret_cast<uint8_t *>(o);
- const bool ok=reinterpret_cast<bool (*)(void *,void *,void *,uint32_t,void *,uint32_t *,bool)>(g15OrgMeSend)(ctl,ctl+0xC0,req,len,resp,&rlen,false);
+ if(len)ok=reinterpret_cast<bool (*)(void *,void *,void *,uint32_t,void *,uint32_t *,bool)>(g15OrgMeSend)(ctl,ctl+0xC0,req,len,resp,&rlen,false);
+ else rlen=0;
+ if(mode==6) {
+  uint32_t st=0;memcpy(&st,resp+8,4);
+  unsigned t=0;for(;t<1000 && !(g15KR(b,0x32260)&(1U<<0xf));++t)IODelay(100);
+  kcr[5]=g15KR(b,0x32260);kcr[6]=t;
+  if(!ok || st || !(kcr[5]&(1U<<0xf)))g15KW(b,0x320f0,0x40000000); // recusou: devolve o bit como estava
+  kcr[7]=g15KR(b,0x320f0);
+ }
+ if(mode==7){kcr[5]=g15KR(b,0x32260);kcr[7]=g15KR(b,0x320f0);}
+ if(b)g15KcrFw(b,false);
  const uint32_t n=__sync_fetch_and_add(&g15MeProbeN,1);auto &p=g15MeProbeLog[n%8];memset(&p,0,sizeof(p));
- p.mode=mode;p.ok=ok;p.rlen=rlen;memcpy(p.req,req,len);memcpy(p.resp,resp,g15Min(rlen,sizeof(p.resp)));
+ p.mode=mode;p.ok=ok;p.rlen=rlen;memcpy(p.req,req,len);memcpy(p.resp,resp,g15Min(rlen,sizeof(p.resp)));memcpy(p.kcr,kcr,sizeof(kcr));
  return ok?kIOReturnSuccess:kIOReturnError;
 }
 static int g15MeProbeSysctl SYSCTL_HANDLER_ARGS {
@@ -3979,9 +4023,11 @@ static int g15MeSysctl SYSCTL_HANDLER_ARGS {
  for(uint32_t k=(g15MeProbeN>8?g15MeProbeN-8:0);k<g15MeProbeN && u<sizeof(s)-400;++k) {
   const auto &p=g15MeProbeLog[k%8];
   u+=snprintf(s+u,sizeof(s)-u,"sonda#%u modo=%u ok=%u req=",k,p.mode,p.ok);
-  for(unsigned i=0;i<(p.mode==3?24u:16u);++i)u+=snprintf(s+u,sizeof(s)-u,"%02x",p.req[i]);
+  for(unsigned i=0;i<(p.mode==3||p.mode==6?24u:(p.mode==5||p.mode==7?0u:16u));++i)u+=snprintf(s+u,sizeof(s)-u,"%02x",p.req[i]);
   u+=snprintf(s+u,sizeof(s)-u," rlen=%u resp=",p.rlen);
   for(unsigned i=0;i<g15Min(p.rlen,32);++i)u+=snprintf(s+u,sizeof(s)-u,"%02x",p.resp[i]);
+  if(p.mode>=5)u+=snprintf(s+u,sizeof(s)-u," | KCR_INIT antes=%08x depois=%08x fim=%08x SIP antes=%08x depois=%08x espera=%u MOCS=%08x fw=%u",
+   p.kcr[0],p.kcr[4],p.kcr[7],p.kcr[1],p.kcr[5],p.kcr[6],p.kcr[2],p.kcr[3]);
   u+=snprintf(s+u,sizeof(s)-u,"\n");
  }
  for(uint32_t k=(g15MeMsgN>16?g15MeMsgN-16:0);k<g15MeMsgN && u<sizeof(s)-400;++k) {
