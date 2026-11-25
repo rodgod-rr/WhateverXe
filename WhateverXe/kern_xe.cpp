@@ -3906,15 +3906,37 @@ static IOReturn g15MeExtWrap(void *uc,uint32_t sel,IOExternalMethodArguments *a,
  }
  return rv;
 }
+// 25/11 (2a etapa): o "01" do seletor 1 e o byte +0xBF do controlador: comeca em 1 e, se a mensagem 0x60009 ao ME voltar com
+// status 0, vira NAO(resp[0x10]==1 || resp[0x13]==1). Para saber qual dos dois casos, registra a resposta CRUA de cada
+// sendMessage (pedido 16 bytes, retorno, tamanho e 24 bytes da resposta). So leitura.
+static mach_vm_address_t g15OrgMeSend=0;
+struct G15MeMsg {uint32_t ok,len,rlen;uint8_t req[16],resp[24];};
+static G15MeMsg g15MeMsgLog[16];static volatile uint32_t g15MeMsgN=0;
+static bool g15MeSendWrap(void *ctl,void *drv,void *req,uint32_t len,void *resp,uint32_t *rlen,bool f) {
+ const bool ok=reinterpret_cast<bool (*)(void *,void *,void *,uint32_t,void *,uint32_t *,bool)>(g15OrgMeSend)(ctl,drv,req,len,resp,rlen,f);
+ const uint32_t n=__sync_fetch_and_add(&g15MeMsgN,1);auto &m=g15MeMsgLog[n%16];memset(&m,0,sizeof(m));
+ m.ok=ok;m.len=len;m.rlen=rlen?*rlen:0xFFFFFFFF;
+ if(req)memcpy(m.req,req,g15Min(len,sizeof(m.req)));
+ if(resp && rlen)memcpy(m.resp,resp,g15Min(*rlen,sizeof(m.resp)));
+ return ok;
+}
 static bool g15MeFwWrap(void *ctl) {
  const bool v=reinterpret_cast<bool (*)(void *)>(g15OrgMeFw)(ctl);
- g15MeFw=v?1:0;__sync_fetch_and_add(&g15MeFwN,1);return v;
+ g15MeFw=static_cast<uint8_t *>(ctl)[0xBF];__sync_fetch_and_add(&g15MeFwN,1);return v;
 }
 static int g15MeSysctl SYSCTL_HANDLER_ARGS {
  (void)arg1;(void)arg2;
  static char s[9000];size_t u=0;s[0]=0;
  const uint32_t n=g15MeN;
- u+=snprintf(s+u,sizeof(s)-u,"ready %d | getFirmwareMode %d (chamadas %u) | externalMethod %u\n",g15OrgMeExt!=0,g15MeFw,g15MeFwN,n);
+ u+=snprintf(s+u,sizeof(s)-u,"ready %d | modo (+0xBF apos getFirmwareMode) %d (chamadas %u) | externalMethod %u | sendMessage %u\n",g15OrgMeExt!=0,g15MeFw,g15MeFwN,n,g15MeMsgN);
+ for(uint32_t k=(g15MeMsgN>16?g15MeMsgN-16:0);k<g15MeMsgN && u<sizeof(s)-400;++k) {
+  const auto &m=g15MeMsgLog[k%16];
+  u+=snprintf(s+u,sizeof(s)-u,"msg#%u ok=%u len=%u req=",k,m.ok,m.len);
+  for(unsigned i=0;i<g15Min(m.len,16);++i)u+=snprintf(s+u,sizeof(s)-u,"%02x",m.req[i]);
+  u+=snprintf(s+u,sizeof(s)-u," rlen=%u resp=",m.rlen);
+  for(unsigned i=0;i<(m.rlen==0xFFFFFFFF?0:g15Min(m.rlen,24));++i)u+=snprintf(s+u,sizeof(s)-u,"%02x",m.resp[i]);
+  u+=snprintf(s+u,sizeof(s)-u,"\n");
+ }
  for(uint32_t k=(n>40?n-40:0);k<n && u<sizeof(s)-300;++k) {
   const auto &e=g15MeLog[k%64];
   u+=snprintf(s+u,sizeof(s)-u,"#%u sel=%u ret=%x in[%u]=%llx,%llx,%llx out[%u]=%llx,%llx,%llx sin=%u:",k,e.sel,e.ret,e.nIn,e.in[0],e.in[1],e.in[2],
@@ -3931,9 +3953,10 @@ static void g15MeBoot(KernelPatcher &patcher,size_t index,mach_vm_address_t addr
  if(checkKernelArgument("-wex-g15-me-off"))return;
  KernelPatcher::RouteRequest r[] {
   {"__ZN22AppleIntelMEUserClient14externalMethodEjP25IOExternalMethodArgumentsP24IOExternalMethodDispatchP8OSObjectPv",g15MeExtWrap,g15OrgMeExt},
-  {"__ZN28AppleIntelMEClientController15getFirmwareModeEv",g15MeFwWrap,g15OrgMeFw}};
- const bool ok=patcher.routeMultiple(index,r,2,address,size);patcher.clearError();
- if(!ok){g15OrgMeExt=0;g15OrgMeFw=0;}
+  {"__ZN28AppleIntelMEClientController15getFirmwareModeEv",g15MeFwWrap,g15OrgMeFw},
+  {"__ZN28AppleIntelMEClientController11sendMessageEP15MEIDriverData_tPvjS2_Pjb",g15MeSendWrap,g15OrgMeSend}};
+ const bool ok=patcher.routeMultiple(index,r,3,address,size);patcher.clearError();
+ if(!ok){g15OrgMeExt=0;g15OrgMeFw=0;g15OrgMeSend=0;}
  sysctl_register_oid(&sysctl__debug_g15me);
  IORegistryEntry::getRegistryRoot()->setProperty("G15MeLogReady",ok);
 }
