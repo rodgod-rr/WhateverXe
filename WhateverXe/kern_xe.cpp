@@ -15657,6 +15657,12 @@ bool XE::wrapTGLAcceleratorStart(IOService *that, IOService *provider) {
 	    OSDynamicCast(OSDictionary, that->getProperty("IOGVAHEVCDecodeCapabilities")))
 		that->setProperty("IOGVAHEVCDecode", "2");
 
+	// G15 (25/11, VP9 fase 1): o AppleGVAVPXDecoder.bundle so registra os decodificadores vp09/qvp9 com hardware se o
+	// IORegistry tiver IOGVAXDecode (os kexts ICL/KBL da Apple publicam "2"). O driver de video TGL ainda NAO tem o
+	// contexto VP9 (tipo 0x1000): este anuncio serve so para testar o caminho AppleGVA -> driver. Desligado por padrao.
+	if (checkKernelArgument("-wex-g15-vp9") && !that->getProperty("IOGVAXDecode"))
+		that->setProperty("IOGVAXDecode", "2");
+
 	if (!tglBlitScratchSize || (*tglBlitScratchSize!=0xD240 && *tglBlitScratchSize!=0xE000)) {
 		SYSLOG("igfx", "TGL blit scratch parameter mismatch");
 		return false;
