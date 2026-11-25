@@ -3883,6 +3883,60 @@ __attribute__((noinline)) static void g15XtBoot() {
  g15XtFb=reinterpret_cast<uint8_t *>(g15XtMap->getVirtualAddress());
  g15XtStat[0]=1;g15XtPublish();
 }
+// G15 (25/11): registro SO DE LEITURA das chamadas ao Intel ME (o VAME do FairPlay usa o AppleIntelMEUserClient do
+// framebuffer). Pergunta do usuario: com o AMFI LIGADO o ME ainda responde "certificado de teste" (seletor 1 -> 01, lido em
+// 22/11 com lldb e AMFI desligado)? Guarda seletor, escalares e os primeiros bytes de entrada/saida de cada externalMethod
+// e o resultado do getFirmwareMode (mensagem 0x60009 ao ME). Nada e alterado. sysctl debug.g15me (texto). -wex-g15-me-off.
+static mach_vm_address_t g15OrgMeExt=0,g15OrgMeFw=0;
+static inline uint32_t g15Min(uint32_t x,uint32_t y){return x<y?x:y;}
+struct G15MeRec {uint32_t sel,ret,nIn,nOut,sIn,sOut;uint64_t in[4],out[4];uint8_t bIn[16],bOut[24];};
+static G15MeRec g15MeLog[64];
+static volatile uint32_t g15MeN=0;static volatile int g15MeFw=-1;static volatile uint32_t g15MeFwN=0;
+static IOReturn g15MeExtWrap(void *uc,uint32_t sel,IOExternalMethodArguments *a,IOExternalMethodDispatch *d,OSObject *t,void *r) {
+ const IOReturn rv=reinterpret_cast<IOReturn (*)(void *,uint32_t,IOExternalMethodArguments *,IOExternalMethodDispatch *,OSObject *,void *)>
+  (g15OrgMeExt)(uc,sel,a,d,t,r);
+ const uint32_t n=__sync_fetch_and_add(&g15MeN,1);auto &e=g15MeLog[n%64];
+ memset(&e,0,sizeof(e));e.sel=sel;e.ret=static_cast<uint32_t>(rv);
+ if(a) {
+  e.nIn=a->scalarInputCount;e.nOut=a->scalarOutputCount;e.sIn=a->structureInputSize;e.sOut=a->structureOutputSize;
+  for(uint32_t i=0;i<4 && a->scalarInput && i<a->scalarInputCount;++i)e.in[i]=a->scalarInput[i];
+  for(uint32_t i=0;i<4 && a->scalarOutput && i<a->scalarOutputCount;++i)e.out[i]=a->scalarOutput[i];
+  if(a->structureInput && !a->structureInputDescriptor)memcpy(e.bIn,a->structureInput,g15Min(a->structureInputSize,sizeof(e.bIn)));
+  if(a->structureOutput && !a->structureOutputDescriptor)memcpy(e.bOut,a->structureOutput,g15Min(a->structureOutputSize,sizeof(e.bOut)));
+ }
+ return rv;
+}
+static bool g15MeFwWrap(void *ctl) {
+ const bool v=reinterpret_cast<bool (*)(void *)>(g15OrgMeFw)(ctl);
+ g15MeFw=v?1:0;__sync_fetch_and_add(&g15MeFwN,1);return v;
+}
+static int g15MeSysctl SYSCTL_HANDLER_ARGS {
+ (void)arg1;(void)arg2;
+ static char s[9000];size_t u=0;s[0]=0;
+ const uint32_t n=g15MeN;
+ u+=snprintf(s+u,sizeof(s)-u,"ready %d | getFirmwareMode %d (chamadas %u) | externalMethod %u\n",g15OrgMeExt!=0,g15MeFw,g15MeFwN,n);
+ for(uint32_t k=(n>40?n-40:0);k<n && u<sizeof(s)-300;++k) {
+  const auto &e=g15MeLog[k%64];
+  u+=snprintf(s+u,sizeof(s)-u,"#%u sel=%u ret=%x in[%u]=%llx,%llx,%llx out[%u]=%llx,%llx,%llx sin=%u:",k,e.sel,e.ret,e.nIn,e.in[0],e.in[1],e.in[2],
+   e.nOut,e.out[0],e.out[1],e.out[2],e.sIn);
+  for(unsigned i=0;i<g15Min(e.sIn,16);++i)u+=snprintf(s+u,sizeof(s)-u,"%02x",e.bIn[i]);
+  u+=snprintf(s+u,sizeof(s)-u," sout=%u:",e.sOut);
+  for(unsigned i=0;i<g15Min(e.sOut,24);++i)u+=snprintf(s+u,sizeof(s)-u,"%02x",e.bOut[i]);
+  u+=snprintf(s+u,sizeof(s)-u,"\n");
+ }
+ return sysctl_handle_string(oidp,s,0,req);
+}
+SYSCTL_PROC(_debug,OID_AUTO,g15me,CTLTYPE_STRING|CTLFLAG_RD|CTLFLAG_LOCKED,nullptr,0,g15MeSysctl,"A","");
+static void g15MeBoot(KernelPatcher &patcher,size_t index,mach_vm_address_t address,size_t size) {
+ if(checkKernelArgument("-wex-g15-me-off"))return;
+ KernelPatcher::RouteRequest r[] {
+  {"__ZN22AppleIntelMEUserClient14externalMethodEjP25IOExternalMethodArgumentsP24IOExternalMethodDispatchP8OSObjectPv",g15MeExtWrap,g15OrgMeExt},
+  {"__ZN28AppleIntelMEClientController15getFirmwareModeEv",g15MeFwWrap,g15OrgMeFw}};
+ const bool ok=patcher.routeMultiple(index,r,2,address,size);patcher.clearError();
+ if(!ok){g15OrgMeExt=0;g15OrgMeFw=0;}
+ sysctl_register_oid(&sysctl__debug_g15me);
+ IORegistryEntry::getRegistryRoot()->setProperty("G15MeLogReady",ok);
+}
 // Os registradores do plano tem buffer duplo e a leitura devolve o valor PENDENTE (1o boot do teste, 22/11: CTL lido ja em
 // X no SURF 0, motivo 4). A prova do console e feita na 1a escrita de CTL em X, ANTES de ela passar: CTL ligado e LINEAR,
 // SURF 0 e stride do console = o estado do firmware. A conversao vem depois, na 1a escrita de SURF 0.
@@ -14370,6 +14424,7 @@ bool XE::processKextFull(KernelPatcher &patcher, size_t index, mach_vm_address_t
      g15MuxBoot(patcher,index,address,size); // G15 mux PS8461E: sysctl debug.g15edp_recover (recoverDPLink da Apple)
      g15PcBoot(patcher,index,address,size,orgTGLRegisterWrite); // G15 #131 passo 1: par do doador antes de cada flip
      g15XtBoot(); // G15 #131 (22/11): console regravado no layout X na tomada do painel
+     g15MeBoot(patcher,index,address,size); // G15 (25/11): registro das chamadas ao Intel ME (FairPlay/VAME)
      patcher.clearError();
      bool smReady=adlsPanelPowerFn && orgTGLRegisterRead;
      if(smReady) {
