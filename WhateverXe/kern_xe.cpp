@@ -3912,8 +3912,19 @@ static IOReturn g15MeExtWrap(void *uc,uint32_t sel,IOExternalMethodArguments *a,
 static mach_vm_address_t g15OrgMeSend=0;
 struct G15MeMsg {uint32_t ok,len,rlen;uint8_t req[16],resp[24];};
 static G15MeMsg g15MeMsgLog[16];static volatile uint32_t g15MeMsgN=0;
+// 25/11 (5a etapa): a mensagem 0x60001 (272 bytes, troca de chaves do VAME) e cifrada ou tem campos legiveis? Guarda as 4
+// ultimas mensagens com 64+ bytes INTEIRAS (pedido e resposta, ate 512 cada), para medir a entropia fora. So leitura.
+// sysctl debug.g15mebig (hex).
+struct G15MeBig {uint32_t ok,len,rlen,cap;uint8_t req[512],resp[512];};
+static G15MeBig g15MeBig[4];static volatile uint32_t g15MeBigN=0;
 static bool g15MeSendWrap(void *ctl,void *drv,void *req,uint32_t len,void *resp,uint32_t *rlen,bool f) {
+ uint8_t reqCopy[512];const uint32_t rc=g15Min(len,sizeof(reqCopy));if(req && len>=64)memcpy(reqCopy,req,rc);
  const bool ok=reinterpret_cast<bool (*)(void *,void *,void *,uint32_t,void *,uint32_t *,bool)>(g15OrgMeSend)(ctl,drv,req,len,resp,rlen,f);
+ if(req && len>=64) {
+  const uint32_t b=__sync_fetch_and_add(&g15MeBigN,1);auto &g=g15MeBig[b%4];memset(&g,0,sizeof(g));
+  g.ok=ok;g.len=len;g.rlen=rlen?*rlen:0xFFFFFFFF;g.cap=rc;memcpy(g.req,reqCopy,rc);
+  if(resp && rlen)memcpy(g.resp,resp,g15Min(*rlen,sizeof(g.resp)));
+ }
  const uint32_t n=__sync_fetch_and_add(&g15MeMsgN,1);auto &m=g15MeMsgLog[n%16];memset(&m,0,sizeof(m));
  m.ok=ok;m.len=len;m.rlen=rlen?*rlen:0xFFFFFFFF;
  if(req)memcpy(m.req,req,g15Min(len,sizeof(m.req)));
@@ -4050,6 +4061,21 @@ static int g15MeSysctl SYSCTL_HANDLER_ARGS {
  return sysctl_handle_string(oidp,s,0,req);
 }
 SYSCTL_PROC(_debug,OID_AUTO,g15me,CTLTYPE_STRING|CTLFLAG_RD|CTLFLAG_LOCKED,nullptr,0,g15MeSysctl,"A","");
+static int g15MeBigSysctl SYSCTL_HANDLER_ARGS {
+ (void)arg1;(void)arg2;
+ static char s[9000];size_t u=0;s[0]=0;const uint32_t n=g15MeBigN;
+ u+=static_cast<size_t>(snprintf(s+u,sizeof(s)-u,"mensagens grandes: %u\n",n));
+ for(uint32_t k=(n>4?n-4:0);k<n && u<sizeof(s)-2200;++k) {
+  const auto &g=g15MeBig[k%4];
+  u+=static_cast<size_t>(snprintf(s+u,sizeof(s)-u,"big#%u ok=%u len=%u rlen=%u\nreq=",k,g.ok,g.len,g.rlen));
+  for(unsigned i=0;i<g.cap;++i)u+=static_cast<size_t>(snprintf(s+u,sizeof(s)-u,"%02x",g.req[i]));
+  u+=static_cast<size_t>(snprintf(s+u,sizeof(s)-u,"\nresp="));
+  for(unsigned i=0;i<(g.rlen==0xFFFFFFFF?0:g15Min(g.rlen,512));++i)u+=static_cast<size_t>(snprintf(s+u,sizeof(s)-u,"%02x",g.resp[i]));
+  u+=static_cast<size_t>(snprintf(s+u,sizeof(s)-u,"\n"));
+ }
+ return sysctl_handle_string(oidp,s,0,req);
+}
+SYSCTL_PROC(_debug,OID_AUTO,g15mebig,CTLTYPE_STRING|CTLFLAG_RD|CTLFLAG_LOCKED,nullptr,0,g15MeBigSysctl,"A","");
 static void g15MeBoot(KernelPatcher &patcher,size_t index,mach_vm_address_t address,size_t size) {
  if(checkKernelArgument("-wex-g15-me-off"))return;
  KernelPatcher::RouteRequest r[] {
@@ -4060,6 +4086,7 @@ static void g15MeBoot(KernelPatcher &patcher,size_t index,mach_vm_address_t addr
  if(!ok){g15OrgMeExt=0;g15OrgMeFw=0;g15OrgMeSend=0;}
  sysctl_register_oid(&sysctl__debug_g15me);
  sysctl_register_oid(&sysctl__debug_g15meprobe);
+ sysctl_register_oid(&sysctl__debug_g15mebig);
  IORegistryEntry::getRegistryRoot()->setProperty("G15MeLogReady",ok);
 }
 // Os registradores do plano tem buffer duplo e a leitura devolve o valor PENDENTE (1o boot do teste, 22/11: CTL lido ja em
