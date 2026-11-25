@@ -3920,15 +3920,62 @@ static bool g15MeSendWrap(void *ctl,void *drv,void *req,uint32_t len,void *resp,
  if(resp && rlen)memcpy(m.resp,resp,g15Min(*rlen,sizeof(m.resp)));
  return ok;
 }
+static void *volatile g15MeCtl=nullptr;
 static bool g15MeFwWrap(void *ctl) {
+ g15MeCtl=ctl;
  const bool v=reinterpret_cast<bool (*)(void *)>(g15OrgMeFw)(ctl);
  g15MeFw=static_cast<uint8_t *>(ctl)[0xBF];__sync_fetch_and_add(&g15MeFwN,1);return v;
 }
+// 25/11 (3a etapa): SONDA de idioma do ME. As mensagens da Apple (cabecalho PXP api 1.0) voltam com status 0x1003. Pergunta
+// do usuario: falando a lingua nova (PXP 4.2, a do i915 no Linux) o ME entende? Envia pelo MESMO caminho do
+// getFirmwareMode (conexao embutida no controlador, ctl+0xC0) e serializado no workloop dele (ctl+0x88), como o doCmdAction.
+// Nada da Apple e alterado e nenhuma chave e tocada. sudo sysctl debug.g15meprobe=N; resultado em sysctl debug.g15me.
+//  1 = controle: o pedido da Apple (api 1.0, cmd 0x60009)      2 = o mesmo cmd 0x60009 declarando api 4.2
+//  3 = PXP42 INIT_SESSION (cmd 0x1e, sessao arb 0xf, modo heavy), igual ao i915      4 = api 4.2 com cmd inexistente 0x0
+struct G15MeProbe {uint32_t mode,ok,rlen;uint8_t req[24],resp[32];};
+static G15MeProbe g15MeProbeLog[8];static volatile uint32_t g15MeProbeN=0;
+static IOReturn g15MeProbeGated(OSObject *o,void *a0,void *,void *,void *) {
+ const uint32_t mode=static_cast<uint32_t>(reinterpret_cast<uintptr_t>(a0));
+ uint32_t req[6]={0};uint32_t len=16;
+ switch(mode){
+  case 1: req[0]=0x00010000;req[1]=0x60009;break;
+  case 2: req[0]=0x00040002;req[1]=0x60009;break;
+  case 3: req[0]=0x00040002;req[1]=0x1e;req[3]=8;req[4]=2;req[5]=0xf;len=24;break;
+  case 4: req[0]=0x00040002;req[1]=0x0;break;
+  default: return kIOReturnBadArgument;
+ }
+ uint8_t resp[0x100];memset(resp,0,sizeof(resp));uint32_t rlen=sizeof(resp);
+ auto *ctl=reinterpret_cast<uint8_t *>(o);
+ const bool ok=reinterpret_cast<bool (*)(void *,void *,void *,uint32_t,void *,uint32_t *,bool)>(g15OrgMeSend)(ctl,ctl+0xC0,req,len,resp,&rlen,false);
+ const uint32_t n=__sync_fetch_and_add(&g15MeProbeN,1);auto &p=g15MeProbeLog[n%8];memset(&p,0,sizeof(p));
+ p.mode=mode;p.ok=ok;p.rlen=rlen;memcpy(p.req,req,len);memcpy(p.resp,resp,g15Min(rlen,sizeof(p.resp)));
+ return ok?kIOReturnSuccess:kIOReturnError;
+}
+static int g15MeProbeSysctl SYSCTL_HANDLER_ARGS {
+ (void)arg1;(void)arg2;int v=0;
+ const int e=sysctl_handle_int(oidp,&v,0,req);
+ if(e || !req->newptr)return e;
+ auto *ctl=static_cast<OSObject *>(g15MeCtl);
+ if(!g15OrgMeSend || !ctl)return ENODEV;
+ auto *wl=OSDynamicCast(IOWorkLoop,*reinterpret_cast<OSObject **>(reinterpret_cast<uint8_t *>(ctl)+0x88));
+ if(!wl)return ENXIO;
+ return wl->runAction(g15MeProbeGated,ctl,reinterpret_cast<void *>(static_cast<uintptr_t>(v)))==kIOReturnSuccess?0:EIO;
+}
+SYSCTL_PROC(_debug,OID_AUTO,g15meprobe,CTLTYPE_INT|CTLFLAG_RW|CTLFLAG_LOCKED,nullptr,0,g15MeProbeSysctl,"I","");
 static int g15MeSysctl SYSCTL_HANDLER_ARGS {
  (void)arg1;(void)arg2;
  static char s[9000];size_t u=0;s[0]=0;
  const uint32_t n=g15MeN;
  u+=snprintf(s+u,sizeof(s)-u,"ready %d | modo (+0xBF apos getFirmwareMode) %d (chamadas %u) | externalMethod %u | sendMessage %u\n",g15OrgMeExt!=0,g15MeFw,g15MeFwN,n,g15MeMsgN);
+ u+=snprintf(s+u,sizeof(s)-u,"sonda: ctl %s | envios %u\n",g15MeCtl?"capturado":"AUSENTE",g15MeProbeN);
+ for(uint32_t k=(g15MeProbeN>8?g15MeProbeN-8:0);k<g15MeProbeN && u<sizeof(s)-400;++k) {
+  const auto &p=g15MeProbeLog[k%8];
+  u+=snprintf(s+u,sizeof(s)-u,"sonda#%u modo=%u ok=%u req=",k,p.mode,p.ok);
+  for(unsigned i=0;i<(p.mode==3?24u:16u);++i)u+=snprintf(s+u,sizeof(s)-u,"%02x",p.req[i]);
+  u+=snprintf(s+u,sizeof(s)-u," rlen=%u resp=",p.rlen);
+  for(unsigned i=0;i<g15Min(p.rlen,32);++i)u+=snprintf(s+u,sizeof(s)-u,"%02x",p.resp[i]);
+  u+=snprintf(s+u,sizeof(s)-u,"\n");
+ }
  for(uint32_t k=(g15MeMsgN>16?g15MeMsgN-16:0);k<g15MeMsgN && u<sizeof(s)-400;++k) {
   const auto &m=g15MeMsgLog[k%16];
   u+=snprintf(s+u,sizeof(s)-u,"msg#%u ok=%u len=%u req=",k,m.ok,m.len);
@@ -3958,6 +4005,7 @@ static void g15MeBoot(KernelPatcher &patcher,size_t index,mach_vm_address_t addr
  const bool ok=patcher.routeMultiple(index,r,3,address,size);patcher.clearError();
  if(!ok){g15OrgMeExt=0;g15OrgMeFw=0;g15OrgMeSend=0;}
  sysctl_register_oid(&sysctl__debug_g15me);
+ sysctl_register_oid(&sysctl__debug_g15meprobe);
  IORegistryEntry::getRegistryRoot()->setProperty("G15MeLogReady",ok);
 }
 // Os registradores do plano tem buffer duplo e a leitura devolve o valor PENDENTE (1o boot do teste, 22/11: CTL lido ja em
