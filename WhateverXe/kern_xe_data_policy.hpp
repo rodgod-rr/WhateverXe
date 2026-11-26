@@ -45,6 +45,10 @@ inline Client clientForFile(const char *path, bool executable) {
         return !strcmp(path, "AppleIntelTGLGraphicsVADriver") || !strcmp(path, "TGLVA") || !strcmp(path, "V9") ?
             Client::WebKitGPU : Client::None;
     }
+    // G15 (26/11): the TGL VAME bundle (ME access for video, the path Apple's WebKit GPU sandbox already admits through
+    // AppleIntelMEUserClient / AppleIntelMEVABundleName); on real Macs it lives in /System/Library/Extensions.
+    if (!strcmp(path, "/Library/GPUBundles/AppleIntelTGLGraphicsVAME.bundle/Contents/MacOS/AppleIntelTGLGraphicsVAME"))
+        return Client::WebKitGPU;
     constexpr const char metal[] = "/Library/GPUBundles/AppleIntelTGLGraphicsMTLDriver.bundle/Contents/MacOS/";
     if (strncmp(path, metal, sizeof(metal)-1)) return Client::None;
     path += sizeof(metal)-1;

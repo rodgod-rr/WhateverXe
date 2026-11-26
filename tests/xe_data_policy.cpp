@@ -63,6 +63,12 @@ int main() {
     }
     for (auto name : {"", "other.dylib", "descriptor.dylib.old", "impostor-real.dylib.old", "../Info.plist"})
         assert(clientForFile((mtl+name).c_str(), true) == Client::None);
+    const std::string vame = "/Library/GPUBundles/AppleIntelTGLGraphicsVAME.bundle/Contents/MacOS/";
+    assert(clientForFile((vame+"AppleIntelTGLGraphicsVAME").c_str(), true) == Client::WebKitGPU);
+    assert(clientForFile(("/System/Volumes/Data"+vame+"AppleIntelTGLGraphicsVAME").c_str(), true) == Client::WebKitGPU);
+    assert(clientForFile((vame+"AppleIntelTGLGraphicsVAME").c_str(), false) == Client::None);
+    for (auto name : {"", "other", "AppleIntelTGLGraphicsVAME.old", "../Info.plist"})
+        assert(clientForFile((vame+name).c_str(), true) == Client::None);
     assert(!service(web, Client::Compiler));
     assert(!service(metal, Client::WebKitGPU));
     assert(!service("/tmp/com.apple.WebKit.GPU", Client::WebKitGPU));
