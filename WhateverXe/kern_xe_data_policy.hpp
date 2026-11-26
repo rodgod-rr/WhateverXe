@@ -40,7 +40,9 @@ inline Client clientForFile(const char *path, bool executable) {
     constexpr const char va[] = "/Library/GPUBundles/AppleIntelTGLGraphicsVADriver.bundle/Contents/MacOS/";
     if (!strncmp(path, va, sizeof(va)-1)) {
         path += sizeof(va)-1;
-        return !strcmp(path, "AppleIntelTGLGraphicsVADriver") || !strcmp(path, "TGLVA") ?
+        // G15 VP9 (26/11): V9 is the G15 VP9 context library the TGLVA loads (weak) next to the driver; without it
+        // Safari's in-process VP9 decode cannot create a context and YouTube falls back to 480p.
+        return !strcmp(path, "AppleIntelTGLGraphicsVADriver") || !strcmp(path, "TGLVA") || !strcmp(path, "V9") ?
             Client::WebKitGPU : Client::None;
     }
     constexpr const char metal[] = "/Library/GPUBundles/AppleIntelTGLGraphicsMTLDriver.bundle/Contents/MacOS/";
