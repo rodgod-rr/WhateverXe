@@ -48,8 +48,11 @@ inline Client clientForFile(const char *path, bool executable) {
     constexpr const char metal[] = "/Library/GPUBundles/AppleIntelTGLGraphicsMTLDriver.bundle/Contents/MacOS/";
     if (strncmp(path, metal, sizeof(metal)-1)) return Client::None;
     path += sizeof(metal)-1;
+    // G15 (26/11): impostor-real.dylib is the original impostor, renamed when the G15 stencilfix shim took the
+    // impostor.dylib name (the shim re-exports it); without it the Metal driver fails to load in WebKit GPU (no WebGL).
     return !strcmp(path, "AppleIntelTGLGraphicsMTLDriver") || !strcmp(path, "descriptor.dylib") ||
-        !strcmp(path, "impostor.dylib") || !strcmp(path, "libigdmd.dylib") ? Client::WebKitGPU : Client::None;
+        !strcmp(path, "impostor.dylib") || !strcmp(path, "impostor-real.dylib") || !strcmp(path, "libigdmd.dylib") ?
+        Client::WebKitGPU : Client::None;
 }
 inline bool readOnly(int mode) { return mode == 1; } // FREAD, no create/truncate/write flags.
 inline bool executeOnly(int prot, int flags) {
