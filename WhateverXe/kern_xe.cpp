@@ -13,6 +13,7 @@
 #include "kern_dsi_native_backing.hpp"
 #include "kern_dsi_native_mode.hpp"
 #include "kern_xe.hpp"
+#include "kern_g15_stampban.hpp"
 #include "kern_rpls_memory.hpp"
 #include "kern_framebuffer_donor.hpp"
 #include "kern_xelp_os.hpp"
@@ -16487,20 +16488,20 @@ static mach_vm_address_t g15OrgCheckProgress=0;static uint32_t g15UnstickMask=0;
 // alterna GPURestartSkipped e reset real, e nunca acaba: video engasga a cada reset e o desmonte do app (contextStop ->
 // finishEvent -> waitForStamp) segura o IOAccel ate o watchdog do WindowServer (24/11 12:04). Regra: o MESMO indice com
 // eventTimeout 3 vezes seguidas (cada uma ate 15 s da anterior) e o anel do motor dele vazio pelo MMIO (HEAD == TAIL) nas
-// 3 -> IGAccelEventMachine::finishStamp(idx, 0x2b) (a primitiva que a propria Intel usa para encerrar os stamps de um
-// canal, motivo 0x2b como no PAVP) e devolve "sem canal" (sem parar o motor nem GDRST). Mesmas excecoes do eventTimeout
+// 3 -> conclui o stamp orfao e devolve "sem canal" (sem parar o motor nem GDRST). Mesmas excecoes do eventTimeout
 // original (faixa de stamps do display e simulacao). -wex-g15-stampban-off desliga. Registro G15StampBan e log G15-stampban.
-static mach_vm_address_t g15OrgEventTimeout=0,g15FinishStamp=0;
+// 27/11: a conclusao deixou de ser o finishStamp (deadlock dentro da trava, panic fora dela; ver g15WrapEventTimeout) e
+// passou a ser a do caminho nativo de display: grava o valor enviado no slot (getStamps()+idx*64), sfence e
+// IntelAccelerator::signalStampUpdate. Ligado por padrao (sem isso o laco congela a maquina: 27/11 00:22, Safari);
+// -wex-g15-stampban-log so registra. Decisao em kern_g15_stampban.hpp (teste tests/g15_stampban.cpp).
+static mach_vm_address_t g15OrgEventTimeout=0,g15SignalStampUpdate=0,g15GetStamps=0;
 static const uint8_t *g15StampLUT=nullptr,*g15StampLUTSCI=nullptr;
 static bool g15StampBanOff=false;
-static bool g15StampBanAct=false;
+static bool g15StampBanLog=false;
 static bool g15BBDumpOff=false;
-struct G15StampLoop {uint32_t n;uint64_t t;};
-static G15StampLoop g15StampLoop[64];
-static volatile uint32_t g15StampBanN=0,g15StampBanLastIdx=UINT32_MAX,g15StampBanLastType=0,g15StampBanSeen=0;
+static G15StampBan::Loop g15StampLoop[G15StampBan::Indices];
+static volatile uint32_t g15StampBanN=0,g15StampBanLastIdx=UINT32_MAX,g15StampBanLastType=0,g15StampBanSeen=0,g15StampBanLastSent=0;
 static void *g15WrapEventTimeout(void *em,int idx);
-static thread_call_t g15StampCall=nullptr;static volatile uint32_t g15StampPendingIdx=0;static void *volatile g15StampPendingEm=nullptr;
-static void g15StampCallFn(thread_call_param_t,thread_call_param_t);
 // G15 (16/11): reset do CCS junto com o do RCS (ver g15WrapResetEngine).
 static mach_vm_address_t g15OrgResetEngine=0,g15GetDefaultReset=0,g15StreamerReset=0;static bool g15CcsResetOff=false;
 static volatile uint32_t g15CcsResetN=0;static bool g15WrapResetEngine(void *ring,void *ctx);
@@ -16625,21 +16626,31 @@ bool XE::installTGLCSB12(KernelPatcher &patcher,size_t index,mach_vm_address_t a
     // lidas dos dois LEA do proprio eventTimeout (16.0.0: +0x3B lea rsi,LUT_SCI; +0x45 lea rbx,LUT), conferidos byte a byte.
    g15StampBanOff=checkKernelArgument("-wex-g15-stampban-off");
    g15BBDumpOff=checkKernelArgument("-wex-g15-bbdump-off");
-   g15StampBanAct=checkKernelArgument("-wex-g15-stampban-act");
+   g15StampBanLog=checkKernelArgument("-wex-g15-stampban-log");
    const auto et=patcher.solveSymbol<mach_vm_address_t>(index,"__ZN19IGAccelEventMachine12eventTimeoutEi",address,size);patcher.clearError();
-   const auto fs=patcher.solveSymbol<mach_vm_address_t>(index,"__ZN19IGAccelEventMachine11finishStampEij",address,size);patcher.clearError();
+   const auto su=patcher.solveSymbol<mach_vm_address_t>(index,"__ZN16IntelAccelerator17signalStampUpdateERK8IGBitSetILm64EE",address,size);patcher.clearError();
+   const auto gs=patcher.solveSymbol<mach_vm_address_t>(index,"__ZNK11IGAccelTask9getStampsEv",address,size);patcher.clearError();
    bool sok=false;
-   if(!g15StampBanOff && et && fs) {
+   if(!g15StampBanOff && et && su && gs) {
     auto p=reinterpret_cast<const uint8_t *>(et);
     static const uint8_t head[]={0x55,0x48,0x89,0xE5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53};
     if(!memcmp(p,head,sizeof(head)) && p[0x3B]==0x48 && p[0x3C]==0x8D && p[0x3D]==0x35 && p[0x45]==0x48 && p[0x46]==0x8D && p[0x47]==0x1D &&
        p[0x63]==0x44 && p[0x64]==0x0F && p[0x65]==0xB6 && p[0x66]==0x3B) {   // +0x63: movzbl (%rbx),%r15d (le a tabela)
      int32_t r1,r2;memcpy(&r1,p+0x3E,4);memcpy(&r2,p+0x48,4);
-     g15StampLUTSCI=p+0x42+r1;g15StampLUT=p+0x4C+r2;g15FinishStamp=fs;
-     if(!g15StampCall)g15StampCall=thread_call_allocate_with_options(g15StampCallFn,nullptr,THREAD_CALL_PRIORITY_KERNEL,0);
-     KernelPatcher::RouteRequest g15e[] {{"__ZN19IGAccelEventMachine12eventTimeoutEi",g15WrapEventTimeout,g15OrgEventTimeout}};
-     sok=patcher.routeMultiple(index,g15e,1,address,size);patcher.clearError();
-     if(!sok)g15FinishStamp=0;
+     g15StampLUTSCI=p+0x42+r1;g15StampLUT=p+0x4C+r2;
+     // Layout do IOAF2 487.4.4 conferido no desmonte (getStamp = *(em+0xFC+idx*24); testStamp le *(em+0x28)[idx]) e o
+     // do signalStampUpdate (accel+0x150 -> getStamps, slot +idx*64). getStamps: mov rdi,[rdi+0x288]; jmp (16.0.0).
+     auto g=reinterpret_cast<const uint8_t *>(gs);
+     static const uint8_t gsHead[]={0x55,0x48,0x89,0xE5,0x48,0x8B,0xBF,0x88,0x02,0x00,0x00,0x5D,0xE9};
+     auto s=reinterpret_cast<const uint8_t *>(su);
+     static const uint8_t suTask[]={0x48,0x8B,0xBF,0x50,0x01,0x00,0x00,0xE8};   // +0x30: mov rdi,[rdi+0x150]; call getStamps
+     int32_t rel=0;memcpy(&rel,s+0x38,4);
+     if(!memcmp(g,gsHead,sizeof(gsHead)) && !memcmp(s+0x30,suTask,sizeof(suTask)) && s+0x3C+rel==g) {
+      g15SignalStampUpdate=su;g15GetStamps=gs;
+      KernelPatcher::RouteRequest g15e[] {{"__ZN19IGAccelEventMachine12eventTimeoutEi",g15WrapEventTimeout,g15OrgEventTimeout}};
+      sok=patcher.routeMultiple(index,g15e,1,address,size);patcher.clearError();
+     }
+     if(!sok)g15SignalStampUpdate=g15GetStamps=0;
     }
    }
    IORegistryEntry::getRegistryRoot()->setProperty("G15StampBanReady",sok);
@@ -17153,9 +17164,9 @@ static int g15HangSysctl SYSCTL_HANDLER_ARGS {
 }
 SYSCTL_PROC(_debug,OID_AUTO,g15hang,CTLTYPE_INT|CTLFLAG_RW|CTLFLAG_ANYBODY|CTLFLAG_LOCKED,nullptr,0,g15HangSysctl,"I","");
 static int g15StampBanSysctl SYSCTL_HANDLER_ARGS {
- (void)arg1;(void)arg2;char s[160];
- snprintf(s,sizeof(s),"ready %d off %d | timeouts seen %u | ended %u | last idx %d type %u",g15FinishStamp!=0,g15StampBanOff,
-  g15StampBanSeen,g15StampBanN,static_cast<int>(g15StampBanLastIdx),g15StampBanLastType);
+ (void)arg1;(void)arg2;char s[192];
+ snprintf(s,sizeof(s),"ready %d off %d log %d | timeouts seen %u | completed %u | last idx %d type %u sent %u",g15SignalStampUpdate!=0,
+  g15StampBanOff,g15StampBanLog,g15StampBanSeen,g15StampBanN,static_cast<int>(g15StampBanLastIdx),g15StampBanLastType,g15StampBanLastSent);
  return sysctl_handle_string(oidp,s,0,req);
 }
 SYSCTL_PROC(_debug,OID_AUTO,g15stampban,CTLTYPE_STRING|CTLFLAG_RD|CTLFLAG_LOCKED,nullptr,0,g15StampBanSysctl,"A","");
@@ -17163,10 +17174,17 @@ static void g15HangSysctlRegister() {
  static bool done=false;if(done)return;done=true;sysctl_register_oid(&sysctl__debug_g15hang);sysctl_register_oid(&sysctl__debug_g15stampban);
 }
 // Ver o comentario de g15OrgEventTimeout. Le so memoria do driver e HEAD/TAIL do anel (sem forcewake: o anel sobrevive ao RC6).
+// Historico: 24/11 12:36 o finishStamp chamado AQUI travou (o eventTimeout roda com a trava da maquina de eventos presa e o
+// finishStamp do IOAF2 pega a mesma); 24/11 13:05 numa thread_call fora da trava ele reentrou em restart_channel ->
+// eventTimeout -> checkForProgress e deu panic (motor nulo, CR2 0x1c40). 27/11: conclusao como o caminho nativo de display
+// (0x15FC7 -> signalDisplayStampUpdate, chamado de dentro do proprio eventTimeout): grava o slot, sfence e
+// signalStampUpdate (mesmos destinos: cache accel+0x1478, IOAF2 vtable+0x228, signalStampsUpdated), devolve "sem canal".
 static void *g15WrapEventTimeout(void *em,int idx) {
+ using namespace G15StampBan;
  auto orig=[&]{return reinterpret_cast<void *(*)(void *,int)>(g15OrgEventTimeout)(em,idx);};
- if(g15StampBanOff || !g15FinishStamp || !g15StampLUT || !g15StampLUTSCI || idx<0 || idx>=64 || !em)return orig();
- auto accel=*reinterpret_cast<uint8_t **>(static_cast<uint8_t *>(em)+0x10);
+ if(g15StampBanOff || !g15SignalStampUpdate || !g15GetStamps || !g15StampLUT || !g15StampLUTSCI || idx<0 || idx>=static_cast<int>(Indices) || !em)return orig();
+ auto m=static_cast<uint8_t *>(em);
+ auto accel=*reinterpret_cast<uint8_t **>(m+0x10);
  if(!accel)return orig();
  const int32_t lo=*reinterpret_cast<int32_t *>(accel+0x11A0),hi=*reinterpret_cast<int32_t *>(accel+0x11A4);
  const uint64_t flags=*reinterpret_cast<uint64_t *>(accel+0x1190);
@@ -17174,45 +17192,44 @@ static void *g15WrapEventTimeout(void *em,int idx) {
  const unsigned type=((flags&0x18000)?g15StampLUTSCI:g15StampLUT)[idx];
  auto sched=*reinterpret_cast<uint8_t **>(accel+0x1250);
  auto streamer=(sched && type<6)?*reinterpret_cast<uint8_t **>(sched+0xCA0+type*8):nullptr;
- bool idle=false;uint32_t head=0,tail=0;
+ bool idle=false,readable=false;uint32_t head=0,tail=0;
  for(unsigned e=0;e<6 && streamer;++e) {
   if(tglCSBEngines[e].streamer!=streamer || !tglCSBEngines[e].hardwareReady)continue;
   TGLCSBIO io(streamer,0);io.acquire();
   if(!io.bar || !io.pointerReg)break;
   const uint32_t base=io.pointerReg-0x3A0;
   tail=*reinterpret_cast<volatile uint32_t *>(io.bar+base+0x30);head=*reinterpret_cast<volatile uint32_t *>(io.bar+base+0x34);
-  idle=(head&0x1FFFFC)==(tail&0x1FFFF8);break;
+  readable=true;idle=ringIdle(head,tail);break;
  }
- auto &l=g15StampLoop[idx];
- const uint64_t now=mach_absolute_time();
+ // IOAccelEventMachineFast2 (487.4.4): enviado = getStamp(idx) = *(em+0xFC+idx*24); slot = (*(em+0x28))[idx].
+ const uint32_t sent=*reinterpret_cast<volatile uint32_t *>(m+0xFC+static_cast<size_t>(idx)*24);
+ auto slots=*reinterpret_cast<volatile uint32_t *volatile **>(m+0x28);
+ volatile uint32_t *slot=slots?slots[idx]:nullptr;
+ const uint32_t done=slot?*slot:0;
+ auto task=*reinterpret_cast<void **>(accel+0x150);
+ auto stamps=task?reinterpret_cast<uint8_t *(*)(void *)>(g15GetStamps)(task):nullptr;
+ const void *expected=stamps?stamps+static_cast<size_t>(idx)*64:nullptr;
+ uint64_t nowUs=0;absolutetime_to_nanoseconds(mach_absolute_time(),&nowUs);nowUs/=1000;
  __sync_add_and_fetch(&g15StampBanSeen,1);
- if(!idle){l.n=0;return orig();}
- l.n=(l.n && l.t && g15Since(l.t)<15000000ULL)?l.n+1:1;l.t=now;
- g15Logf("G15-stampban idx=%d tipo=%u vezes=%u head=%x tail=%x\n",idx,type,l.n,head,tail);
- if(l.n<3){g15LogFlush();return orig();}
- // 24/11 12:36: chamar o finishStamp AQUI travou o sistema: o eventTimeout roda na thread IGAccelEventMachine com a trava
- // da maquina de eventos presa, e o finishStamp do IOAF2 pega a mesma trava (auto-deadlock, watchdog do WindowServer).
- // Agora so agenda: o finishStamp roda numa thread_call depois que o eventTimeout devolve e solta a trava.
- l.n=0;
- // 24/11 13:05: o finishStamp tambem nao serve fora da trava: por dentro ele chama handleFinishChannelRestart ->
- // restart_channel -> eventTimeout -> checkForProgress, que acessou um motor nulo (panic CR2 0x1c40). Por padrao so registra;
- // a acao fica atras de -wex-g15-stampban-act (para testes).
- if(!g15StampBanAct){g15Logf("G15-stampban idx=%d tipo=%u seria encerrado (so registro)\n",idx,type);g15LogFlush();return orig();}
- if(!g15StampCall || __sync_lock_test_and_set(&g15StampPendingIdx,static_cast<uint32_t>(idx)+1)) {g15LogFlush();return orig();}
- g15StampPendingEm=em;g15StampBanLastIdx=static_cast<uint32_t>(idx);g15StampBanLastType=type;
- thread_call_enter(g15StampCall);
- g15Logf("G15-stampban idx=%d tipo=%u agendado (finishStamp 0x2b fora da trava), sem reset\n",idx,type);
+ auto &l=g15StampLoop[idx];
+ const uint32_t n=observe(l,readable && idle,sent,done,nowUs);
+ if(!n)return orig();
+ Inputs in;in.idx=idx;in.ringReadable=readable;in.ringIdle=idle;in.timeouts=n;
+ in.slot=const_cast<const uint32_t *>(slot);in.expectedSlot=expected;in.sent=sent;in.done=done;in.completed=g15StampBanN;
+ const uint32_t why=blockers(in);
+ g15Logf("G15-stampban idx=%d tipo=%u vezes=%u head=%x tail=%x enviado=%u slot=%u bloqueios=%x\n",idx,type,n,head,tail,sent,done,why);
+ if(why){g15LogFlush();return orig();}
+ l=Loop {};
+ if(g15StampBanLog){g15Logf("G15-stampban idx=%d tipo=%u seria concluido (so registro)\n",idx,type);g15LogFlush();return orig();}
+ *slot=sent;
+ __asm__ volatile("sfence":::"memory");
+ const uint64_t mask=1ULL<<idx;
+ reinterpret_cast<void (*)(void *,const uint64_t *)>(g15SignalStampUpdate)(accel,&mask);
+ g15StampBanLastIdx=static_cast<uint32_t>(idx);g15StampBanLastType=type;g15StampBanLastSent=sent;
+ const uint32_t total=__sync_add_and_fetch(&g15StampBanN,1);
+ g15Logf("G15-stampban idx=%d tipo=%u CONCLUIDO %u->%u (slot+signalStampUpdate), sem reset; total=%u\n",idx,type,done,sent,total);
  g15LogFlush();
  return nullptr;
-}
-static void g15StampCallFn(thread_call_param_t,thread_call_param_t) {
- const uint32_t p=g15StampPendingIdx;void *em=g15StampPendingEm;
- if(p && em && g15FinishStamp) {
-  reinterpret_cast<uint32_t (*)(void *,int,uint32_t)>(g15FinishStamp)(em,static_cast<int>(p-1),0x2b);
-  __sync_add_and_fetch(&g15StampBanN,1);
-  g15Logf("G15-stampban idx=%u ENCERRADO (finishStamp 0x2b); total=%u\n",p-1,g15StampBanN);g15LogFlush();
- }
- __sync_lock_release(&g15StampPendingIdx);
 }
 static void g15LogResetState(void *resetStreamer) {
  g15ExecWakeRelease();
