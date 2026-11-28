@@ -15877,6 +15877,17 @@ bool XE::wrapTGLAcceleratorStart(IOService *that, IOService *provider) {
 	if (checkKernelArgument("-wex-g15-vp9") && !that->getProperty("IOGVAXDecode"))
 		that->setProperty("IOGVAXDecode", "2");
 
+	// G15 (28/11, v11): no modo GuC o motor de video (VCS, stampIdx 3) nunca conclui (gpu_stamp=0) e a recuperacao
+	// derruba o sistema depois do login. No teste, tirar o video por hardware (AppleGVA nao acha o acelerador).
+	// -wex-g15-sched4-video mantem.
+	if (checkKernelArgument("-wex-g15-sched4") && !checkKernelArgument("-disablegfxfirmware") &&
+	    !checkKernelArgument("-wex-g15-sched4-video")) {
+		static const char *gva[] {"IOGVABGRAEnc","IOGVACodec","IOGVAHEVCDecode","IOGVAHEVCDecodeCapabilities",
+			"IOGVAHEVCEncodeCapabilities","IOGVAScaler","IOGVAXDecode","IOVARendererID"};
+		for (auto k:gva) that->removeProperty(k);
+		IORegistryEntry::getRegistryRoot()->setProperty("G15Sched4NoVideo",true);
+	}
+
 	if (!tglBlitScratchSize || (*tglBlitScratchSize!=0xD240 && *tglBlitScratchSize!=0xE000)) {
 		SYSLOG("igfx", "TGL blit scratch parameter mismatch");
 		return false;
