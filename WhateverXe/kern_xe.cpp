@@ -4191,6 +4191,51 @@ __attribute__((noreturn,noinline)) static void g15GuCFailPanic(volatile uint8_t 
   "c050=%08x c340=%08x c314=%08x c064=%08x c180=%08x c184=%08x c300=%08x c304=%08x",v[0],v[0]&0xFE,(v[0]>>8)&0xFF,
   v[1],v[2],v[3],v[4],v[5],v[6],v[7],v[8]);
 }
+// G15 (28/11, v6): rastro do start no escalonador 4. Cada etapa escreve ">nome" antes e "<nome = r" depois, na tela
+// (-v); a ultima linha numa foto mostra onde travou. So integer/ponteiro nos 6 registradores de argumento (todas as
+// funcoes abaixo), so as 3 primeiras chamadas de cada.
+static const char *g15TrNames[] {
+ "__ZN11IGScheduler12initFirmwareEv","__ZN12IGScheduler412loadFirmwareEv",
+ "__ZN13IGHardwareGuC15initWithOptionsEP16IntelAccelerator","__ZN13IGHardwareGuC16initSchedControlEv",
+ "__ZN13IGHardwareGuC19initWorkItemHistoryEj","__ZN13IGHardwareGuC13initDoorbellsEv",
+ "__ZN21IGHardwareGuCCTBuffer11withOptionsEP22IOGraphicsAccelerator2","__ZN13IGHardwareGuC14initInterruptsEv",
+ "__ZN13IGHardwareGuC13loadGuCBinaryEv","__ZN13IGHardwareGuC31registerCommandTransportBuffersEv",
+ "__ZN13IGHardwareGuC15createUkContextEy25UK_GEN11_CONTEXT_PRIORITY","__ZN13IGHardwareGuC16setupContextPoolEi",
+ "__ZN13IGHardwareGuC15setupLogBuffersEjiii","__ZN13IGHardwareGuC26setupAdditionalDataStructsEv",
+ "__ZN17IGInterruptBridge6enableEv","__ZN16IntelAccelerator25populateResetRegisterListEv",
+ "__ZN18IGGarbageCollector6enableEv"};
+static constexpr size_t g15TrCount=sizeof(g15TrNames)/sizeof(g15TrNames[0]);
+static mach_vm_address_t g15TrOrg[g15TrCount] {};
+static uint32_t g15TrSeen[g15TrCount] {};
+static uint32_t g15TrSeq {};
+template <size_t I> static uint64_t g15TrWrap(uint64_t a,uint64_t b,uint64_t c,uint64_t d,uint64_t e,uint64_t f) {
+ const uint32_t n=__atomic_add_fetch(&g15TrSeen[I],1,__ATOMIC_RELAXED);
+ const uint32_t q=__atomic_add_fetch(&g15TrSeq,1,__ATOMIC_RELAXED);
+ if(n<=3)SYSLOG("igfx","G15 rastro #%u >%s",q,g15TrNames[I]+3);
+ const uint64_t r=reinterpret_cast<uint64_t(*)(uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t)>(g15TrOrg[I])(a,b,c,d,e,f);
+ if(n<=3)SYSLOG("igfx","G15 rastro #%u <%s = %llx",q,g15TrNames[I]+3,r);
+ return r;
+}
+template <size_t... I> struct g15TrSeq_ {};
+template <size_t N, size_t... I> struct g15TrMake : g15TrMake<N-1,N-1,I...> {};
+template <size_t... I> struct g15TrMake<0,I...> { using type=g15TrSeq_<I...>; };
+template <size_t... I> static void g15TrFill(mach_vm_address_t *w,g15TrSeq_<I...>) {
+ const mach_vm_address_t v[] {reinterpret_cast<mach_vm_address_t>(g15TrWrap<I>)...};
+ for(size_t i=0;i<sizeof...(I);++i)w[i]=v[i];
+}
+__attribute__((noinline)) static void g15Sched4Trace(KernelPatcher &patcher,size_t index,mach_vm_address_t address,size_t size) {
+ mach_vm_address_t wraps[g15TrCount] {};
+ g15TrFill(wraps,typename g15TrMake<g15TrCount>::type{});
+ uint32_t ok=0;
+ for(size_t i=0;i<g15TrCount;++i) {
+  KernelPatcher::RouteRequest req(g15TrNames[i],wraps[i],g15TrOrg[i]);
+  if(patcher.routeMultiple(index,&req,1,address,size))++ok;
+  patcher.clearError();
+ }
+ IORegistryEntry::getRegistryRoot()->setProperty("G15Sched4Trace",ok,32);
+ SYSLOG("igfx","G15 rastro: %u de %u etapas instaladas",ok,static_cast<unsigned>(g15TrCount));
+}
+
 __attribute__((noinline)) static void g15Sched4Diag(KernelPatcher &patcher,size_t index,mach_vm_address_t address,size_t size) {
  if(!checkKernelArgument("-wex-g15-sched4") || checkKernelArgument("-disablegfxfirmware"))return;
  const char *state="SymbolMismatch";
@@ -4209,6 +4254,7 @@ __attribute__((noinline)) static void g15Sched4Diag(KernelPatcher &patcher,size_
  }
  IORegistryEntry::getRegistryRoot()->setProperty("G15Sched4Diag",state);
  SYSLOG("igfx","G15 sched4 diag v2: %s",state);
+ g15Sched4Trace(patcher,index,address,size);
 }
 
 __attribute__((noinline)) static void g15PsrBoot(KernelPatcher &patcher,size_t index,mach_vm_address_t address,size_t size,bool fastWrRouted) {
