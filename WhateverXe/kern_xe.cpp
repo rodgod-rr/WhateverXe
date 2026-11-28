@@ -16179,6 +16179,54 @@ void XE::wrapTGLAcceleratorStop(IOService *that,IOService *provider) {
  }
 }
 
+// G15 (28/11, v10): modo GuC (escalonador 4). (1) Os WAs de motor do G15GtWa so entram no caminho de host
+// (tglCSBInitialize); aqui sao gravados uma vez no fim do start, com forcewake proprio (-wex-g15-gtwa-off desliga).
+// (2) Captura do estado 5/15/30 s depois (RCS/BCS, GuC, interrupcoes) por IOLog, que fica no log unificado.
+static volatile uint8_t *g15GucMmio {};
+static thread_call_t g15GucDumpCall {};
+static uint32_t g15GucDumpN {};
+static bool g15FwRender(volatile uint8_t *m,bool on) {
+ *reinterpret_cast<volatile uint32_t *>(m+0xA278)=on?0x00010001:0x00010000;
+ if(!on)return true;
+ for(unsigned i=0;i<500;++i){if(*reinterpret_cast<volatile uint32_t *>(m+0xD84)&1)return true;IODelay(100);}
+ return false;
+}
+static void g15GucApplyGtWa(volatile uint8_t *m) {
+ if(!m || checkKernelArgument("-wex-g15-gtwa-off"))return;
+ auto r=[&](uint32_t a){return *reinterpret_cast<volatile uint32_t *>(m+a);};
+ auto w=[&](uint32_t a,uint32_t v){*reinterpret_cast<volatile uint32_t *>(m+a)=v;(void)*reinterpret_cast<volatile uint32_t *>(m+a);};
+ const bool fw=g15FwRender(m,true);
+ const uint32_t ff=r(0x20A0); if(ff!=~0U)w(0x20A0,ff|(1U<<19));
+ const uint32_t sel=r(0xFDC); if(sel!=~0U)w(0xFDC,sel|0x80000000U);
+ w(0xE4F4,(1U<<24)|(1U<<8)); w(0xE48C,(1U<<25)|(1U<<9)); w(0xE18C,(1U<<31)|(1U<<15));
+ if(sel!=~0U)w(0xFDC,sel);
+ IOLog("G15 GuC: GtWa fw=%d 20A0=%08x E4F4=%08x E48C=%08x E18C=%08x\n",fw,r(0x20A0),r(0xE4F4),r(0xE48C),r(0xE18C));
+ g15FwRender(m,false);
+}
+static void g15GucDump(thread_call_param_t,thread_call_param_t) {
+ auto m=g15GucMmio; if(!m)return;
+ auto r=[&](uint32_t a){return *reinterpret_cast<volatile uint32_t *>(m+a);};
+ const bool fw=g15FwRender(m,true);
+ const unsigned n=++g15GucDumpN;
+ IOLog("G15 GuC dump %u fw=%d GUC c000=%08x c180=%08x c184=%08x c188=%08x c18c=%08x | IRQ mstr=%08x dw0=%08x dw1=%08x gucen=%08x gucmask=%08x\n",
+  n,fw,r(0xC000),r(0xC180),r(0xC184),r(0xC188),r(0xC18C),r(0x190010),r(0x190018),r(0x19001C),r(0x190038),r(0x1900E8));
+ static const uint32_t bases[] {0x2000u,0x22000u};
+ for(uint32_t b: bases) {
+  IOLog("G15 GuC dump %u %s head=%08x tail=%08x ctl=%08x acthd=%08x ipehr=%08x ipeir=%08x instdone=%08x mimode=%08x bbstate=%08x els=%08x:%08x esr=%08x\n",
+   n,b==0x2000?"RCS":"BCS",r(b+0x34),r(b+0x30),r(b+0x3C),r(b+0x74),r(b+0x68),r(b+0x64),r(b+0x6C),r(b+0x9C),r(b+0x110),r(b+0x234),r(b+0x238),r(b+0xB8));
+ }
+ g15FwRender(m,false);
+ const uint32_t next[] {10000,15000};
+ if(n<=2){uint64_t dl;clock_interval_to_deadline(next[n-1],1000000,&dl);thread_call_enter_delayed(g15GucDumpCall,dl);}
+}
+static void g15GucStart(void *accel,uint32_t sched) {
+ if(sched!=4 || !accel)return;
+ g15GucMmio=*reinterpret_cast<volatile uint8_t **>(static_cast<uint8_t *>(accel)+0x1240);
+ g15GucApplyGtWa(g15GucMmio);
+ if(!g15GucDumpCall)g15GucDumpCall=thread_call_allocate(g15GucDump,nullptr);
+ if(g15GucDumpCall){uint64_t dl;clock_interval_to_deadline(5000,1000000,&dl);thread_call_enter_delayed(g15GucDumpCall,dl);}
+}
+
 // Separate bounded startup history: no private-object reads or additional MMIO.
 void XE::tglObserveAccelerator(IOService *that, uint32_t stage, bool done, uint64_t result, uint64_t detail) {
 	static uint32_t sequence {};
@@ -16207,6 +16255,7 @@ void XE::tglObserveAccelerator(IOService *that, uint32_t stage, bool done, uint6
 		SYSLOG("igfx", "G15 sched4 fim: escalonador=%u (4=GuC Intel, 5=host) GUC_STATUS=%08x/%08x/%08x ukernel=%02x bootrom=%02x",
 			sched, st[0], st[1], st[2], (st[2] >> 8) & 0xFF, st[2] & 0xFE);
 		IOLog("G15 sched4 fim: escalonador=%u GUC_STATUS=%08x ukernel=%02x\n", sched, st[2], (st[2] >> 8) & 0xFF);
+		g15GucStart(that, sched);
 	}
 	if (callbackXE->adlnDetected)
 		IOLog("AlderLakeN native stage=%u done=%u result=%llx detail=%llx\n",stage,done,result,detail);
