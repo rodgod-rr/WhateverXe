@@ -15665,6 +15665,29 @@ bool XE::wrapTGLAcceleratorStart(IOService *that, IOService *provider) {
 		that->setProperty("Development",copy);copy->release();
 		pci->setProperty("N97NativeStartAllowed",true);
 	}
+	// G15 (28/11, docs/GUC-APPLE.md no projeto): teste do escalonador 4 da Apple = GuC da INTEL v33.0.3 embutido
+	// (__KmGen12TGLGuCBinary, IGScheduler4/IGHardwareGuC, CCS na classe compute do GuC). O padrao sem
+	// -disablegfxfirmware e o 3 (GuC da Apple, Gen11). So grava Development/GraphicsSchedulerSelect = 4 antes do start;
+	// nada mais do WEX muda. Exige boot SEM -disablegfxfirmware (com ele o driver forca o 5 e isto nao roda).
+	// Registro: G15Sched4 = Requested/NoDevelopment/HostForced. Se o firmware falhar, o driver cai no host sozinho
+	// (SchedulerFallbackOnFirmwareFail = 1), mas sem os ganchos de host do WEX.
+	if (checkKernelArgument("-wex-g15-sched4")) {
+		const char *state="HostForced";
+		if (!checkKernelArgument("-disablegfxfirmware")) {
+			auto dev=OSDynamicCast(OSDictionary,that->getProperty("Development"));
+			auto copy=dev ? OSDictionary::withDictionary(dev) : nullptr;
+			auto num=OSNumber::withNumber(4ULL,32);
+			if (copy && num) {
+				copy->setObject("GraphicsSchedulerSelect",num);
+				that->setProperty("Development",copy);
+				state="Requested";
+			} else state="NoDevelopment";
+			OSSafeReleaseNULL(num);OSSafeReleaseNULL(copy);
+		}
+		IORegistryEntry::getRegistryRoot()->setProperty("G15Sched4",state);
+		SYSLOG("igfx","G15 sched4: %s",state);
+	}
+
 	// The current kernel personality uses 0x1080040, rejected by AppleGVA before
 	// AVD_CreateAVDAccelerator. The paired TGL VA donor returns 0x1080080.
 	// Align this registry identity only; keep the real PCI ID and TGL bundle.
