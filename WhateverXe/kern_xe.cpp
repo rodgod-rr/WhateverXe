@@ -4182,14 +4182,38 @@ static bool g15DisplayFwGate() {
 // (mov eax,[rax]; lea rdi,msg; xor eax,eax; call _panic) viram  mov rdi,rax; movabs rax,g15GuCFailPanic; call rax; nop.
 // Nesse ponto rax = MMIO+0xC000 (GUC_STATUS) nos dois caminhos que levam ao panic. A funcao le os registradores e
 // panica com eles; nao ha retorno nem queda para o host (a v1 dependia de uma rota da funcao e travou sem panic).
+// G15 GuC 70 (etapa 1, docs/GUC70-PLANO.md): estado da troca/ADS 70, preenchido por g15Guc70Swap e g15Ads70Build.
+static bool g15Guc70On {};
+static uint32_t g15Guc70Ver {}, g15Guc70Dma {}, g15Guc70Priv {};
+static uint32_t g15Guc70Rec[16] {};   // G15GucAds70: ads ggtt, tamanho, log ggtt, priv off, devid, fusivel, vd, ve, dbs, estado, prm[0..5]
+static volatile uint32_t *g15Guc70LogVa {};   // 1a pagina do log do GuC (estados dos buffers)
+static volatile uint8_t *g15HangMmio;
 __attribute__((noreturn,noinline)) static void g15GuCFailPanic(volatile uint8_t *status) {
- static const uint32_t regs[] {0xC000,0xC050,0xC340,0xC314,0xC064,0xC180,0xC184,0xC300,0xC304};
+ static const uint32_t regs[] {0xC000,0xC050,0xC340,0xC314,0xC064,0xC180,0xC184,0xC300,0xC304,0xC188,0xC18C,0xC190,0xC194,0xC198};
  uint32_t v[arrsize(regs)] {};
  auto mmio=status ? status-0xC000 : nullptr;
  if(mmio)for(size_t i=0;i<arrsize(regs);++i)v[i]=*reinterpret_cast<volatile uint32_t *>(mmio+regs[i]);
- panic("G15 sched4: GuC v33 nao subiu. c000=%08x (bootrom %02x ukernel %02x; RSA falhou = bootrom a0, pronto = ukernel f0) "
-  "c050=%08x c340=%08x c314=%08x c064=%08x c180=%08x c184=%08x c300=%08x c304=%08x",v[0],v[0]&0xFE,(v[0]>>8)&0xFF,
-  v[1],v[2],v[3],v[4],v[5],v[6],v[7],v[8]);
+ panic("G15 sched4: GuC %s nao subiu. c000=%08x (bootrom %02x ukernel %02x; RSA falhou = bootrom a0, pronto = ukernel f0) "
+  "c050=%08x c340=%08x c314=%08x c064=%08x c180=%08x c300=%08x c304=%08x prm %08x %08x %08x %08x %08x %08x | ads70 %08x sz %x log %08x devid %08x",
+  g15Guc70On?"70":"33/35",v[0],v[0]&0xFE,(v[0]>>8)&0xFF,
+  v[1],v[2],v[3],v[4],v[5],v[7],v[8],v[6],v[9],v[10],v[11],v[12],v[13],g15Guc70Rec[0],g15Guc70Rec[1],g15Guc70Rec[2],g15Guc70Rec[4]);
+}
+// Etapa 1 do GuC 70: a Apple ainda fala a interface 33 depois do READY, entao o boot de teste termina aqui com os valores.
+__attribute__((noreturn,noinline)) static void g15Guc70ReadyPanic(uint64_t ret) {
+ auto m=g15HangMmio;
+ auto r=[&](uint32_t a){return m?*reinterpret_cast<volatile uint32_t *>(m+a):0xDEADBEEFU;};
+ const uint32_t s0=r(0xC000);
+ IOSleep(500);
+ const uint32_t s1=r(0xC000);
+ uint32_t sc[9]; for(uint32_t i=0;i<9;++i)sc[i]=r(0xC180+4*i);
+ uint32_t lg[8] {}; if(g15Guc70LogVa)for(int i=0;i<8;++i)lg[i]=g15Guc70LogVa[i];
+ panic("G15 GuC70 etapa1: load=%llx c000=%08x (ukernel %02x) +500ms c000=%08x (ukernel %02x) | fw %u.%u.%u dma %x priv %x | "
+  "scratch0-8 %08x %08x %08x %08x %08x %08x %08x %08x %08x | c050=%08x c340=%08x | ads %08x sz %x log %08x priv@%x devid %08x "
+  "fuse %08x vd %x ve %x dbs %08x | estado %x | logst %08x %08x %08x %08x %08x %08x %08x %08x",
+  ret,s0,(s0>>8)&0xFF,s1,(s1>>8)&0xFF,(g15Guc70Ver>>16)&0xFF,(g15Guc70Ver>>8)&0xFF,g15Guc70Ver&0xFF,g15Guc70Dma,g15Guc70Priv,
+  sc[0],sc[1],sc[2],sc[3],sc[4],sc[5],sc[6],sc[7],sc[8],r(0xC050),r(0xC340),
+  g15Guc70Rec[0],g15Guc70Rec[1],g15Guc70Rec[2],g15Guc70Rec[3],g15Guc70Rec[4],g15Guc70Rec[5],g15Guc70Rec[6],g15Guc70Rec[7],
+  g15Guc70Rec[8],g15Guc70Rec[9],lg[0],lg[1],lg[2],lg[3],lg[4],lg[5],lg[6],lg[7]);
 }
 // G15 (28/11, v6): rastro do start no escalonador 4. Cada etapa escreve ">nome" antes e "<nome = r" depois, na tela
 // (-v); a ultima linha numa foto mostra onde travou. So integer/ponteiro nos 6 registradores de argumento (todas as
@@ -4229,7 +4253,6 @@ static constexpr size_t g15TrCount=sizeof(g15TrNames)/sizeof(g15TrNames[0]);
 static mach_vm_address_t g15TrOrg[g15TrCount] {};
 static uint32_t g15TrSeen[g15TrCount] {};
 static uint32_t g15TrSeq {};
-static volatile uint8_t *g15HangMmio;
 // v17: WAs de motor do G15GtWa para o modo GuC (copia autossuficiente; no host ficam em tglCSBInitialize).
 static void g15GucGtWaNow(volatile uint8_t *m) {
  if(!m || checkKernelArgument("-wex-g15-gtwa-off"))return;
@@ -4251,6 +4274,7 @@ template <size_t I> static uint64_t g15TrWrap(uint64_t a,uint64_t b,uint64_t c,u
  if(n<=3)SYSLOG("igfx","G15 rastro #%u >%s",q,g15TrNames[I]+3);
  const uint64_t r=reinterpret_cast<uint64_t(*)(uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t)>(g15TrOrg[I])(a,b,c,d,e,f);
  if(n<=3)SYSLOG("igfx","G15 rastro #%u <%s = %llx",q,g15TrNames[I]+3,r);
+ if(I==8 && g15Guc70On && !checkKernelArgument("-wex-g15-guc70-nopanic"))g15Guc70ReadyPanic(r); // loadGuCBinary voltou (READY)
  // v17: o IGGarbageCollector::enable (15) nao rodou no GuC; v17b usa o createUkContext (10). Aplica ali os
  // WAs de motor do G15GtWa (no host so entram pelo tglCSBInitialize, que nao roda com GuC).
  if(I==10 && n==1)g15GucGtWaNow(g15HangMmio); // createUkContext: roda logo depois do GuC pronto (v17b)
@@ -4315,6 +4339,149 @@ __attribute__((noinline)) static const char *g15Guc35Swap(KernelPatcher &patcher
 #endif
 }
 
+// G15 GuC 70, etapa 1 (29/11, docs/GUC70-PLANO.md): com -wex-g15-guc70 a troca e pelo tgl_guc_70.bin (linux-firmware;
+// o i915 usa o de TGL no ADL-S/RPL-S). Os tamanhos saem do cabecalho CSS (nao fixos): cabecalho 128 B + ucode
+// ((size_dw - header_size_dw) * 4) = copia e DMA; RSA (key_size_dw * 4 = 256 B) logo depois. O binario NAO vai para o
+// repositorio: a build local gera g15_guc70_fw.h (xxd -i) de downloads/guc-70 do projeto.
+#if __has_include("g15_guc70_fw.h")
+#include "g15_guc70_fw.h"
+#define G15_HAVE_GUC70 1
+#endif
+__attribute__((noinline)) static const char *g15Guc70Swap(KernelPatcher &patcher,mach_vm_address_t address,size_t size) {
+#ifndef G15_HAVE_GUC70
+ (void)patcher;(void)address;(void)size;return "NotBuiltIn";
+#else
+ const uint8_t *fw=tgl_guc_70_bin; const size_t len=tgl_guc_70_bin_len;
+ auto d=[&](size_t o){uint32_t v;memcpy(&v,fw+o,4);return v;};
+ if(len<0x80 || d(0)!=6 || d(0x10)!=0x8086)return "BadEmbedded";
+ const uint32_t hdw=d(4),sdw=d(0x18),key=d(0x1C),mod=d(0x20),ex=d(0x24),ver=d(0x40);
+ if((hdw-key-mod-ex)*4!=0x80)return "BadCss";
+ const uint32_t dma=0x80+(sdw-hdw)*4, rsa=key*4;
+ if(rsa!=0x100 || sdw<=hdw || dma+rsa>len || len>0x66300 || (dma&3))return "BadSizes";
+ if(((ver>>16)&0xFF)!=70)return "NotV70";
+ if(size<0xE0400+0x66300)return "Size";
+ auto dst=reinterpret_cast<uint8_t *>(address+0xE0400);
+ if(dst[0]!=6 || *reinterpret_cast<const uint32_t *>(dst+0x40)!=0x00210003)return "NotV33";
+ // os 3 pontos com 0x66200 fixo: memcpy (0x2015D), leitura da RSA para 0xC200 (0x20245), DMA_COPY_SIZE 0xC310 (0x20261)
+ uint8_t s1[5] {0xba,0x00,0x62,0x06,0x00}, s2[8] {0x42,0x8b,0xbc,0x3e,0x00,0x62,0x06,0x00},
+  s3[10] {0xc7,0x80,0x10,0xc3,0x00,0x00,0x00,0x62,0x06,0x00};
+ uint8_t r1[5],r2[8],r3[10];
+ memcpy(r1,s1,5);memcpy(r1+1,&dma,4); memcpy(r2,s2,8);memcpy(r2+4,&dma,4); memcpy(r3,s3,10);memcpy(r3+6,&dma,4);
+ struct {mach_vm_address_t at;const uint8_t *f,*r;size_t n;} sites[] {{0x2015D,s1,r1,5},{0x20245,s2,r2,8},{0x20261,s3,r3,10}};
+ for(auto &x:sites)if(memcmp(reinterpret_cast<void *>(address+x.at),x.f,x.n))return "SitesMismatch";
+ if(MachInfo::setKernelWriting(true,KernelPatcher::kernelWriteLock)!=KERN_SUCCESS)return "NoWrite";
+ memcpy(dst,fw,len); memset(dst+len,0,0x66300-len);
+ MachInfo::setKernelWriting(false,KernelPatcher::kernelWriteLock);
+ if(*reinterpret_cast<const uint32_t *>(dst+0x40)!=ver)return "CopyFailed";
+ for(auto &x:sites) {
+  KernelPatcher::LookupPatch patch {&kextIntelTGL,x.f,x.r,x.n,1};
+  patcher.applyLookupPatch(&patch,reinterpret_cast<uint8_t *>(address+x.at),x.n+1);patcher.clearError();
+  if(memcmp(reinterpret_cast<void *>(address+x.at),x.r,x.n))return "PatchFailed";
+ }
+ g15Guc70Ver=ver; g15Guc70Dma=dma; g15Guc70Priv=d(0x78); g15Guc70On=true;
+ return "Swapped70";
+#endif
+}
+
+// ADS da interface 70 (i915 intel_guc_ads.c / intel_guc_fwif.h). Blob proprio (o da Apple tem o layout 33 e e pequeno
+// para os dados privados do 70): guc_ads | guc_policies | guc_gt_system_info | guc_engine_usage | (regsets: vazio) |
+// golden contexts (zerados, como o i915 na 1a carga) | pagina de WA KLV (vazia: os KLVs sao de 12.70+) | pagina de
+// capture nula (lista com 0 descritores) | dados privados (css private_data_size) | log do GuC (estado + debug 64K +
+// crash 8K + capture 1M, padrao do i915).
+struct G15GucRegSet70 {uint32_t address; uint16_t count, reserved;} __attribute__((packed));
+struct G15GucAds70 {
+ G15GucRegSet70 reg_state_list[16][32];
+ uint32_t reserved0, scheduler_policies, gt_system_info, reserved1, control_data;
+ uint32_t golden_context_lrca[16], eng_state_size[16], private_data, reserved2;
+ uint32_t capture_instance[2][16], capture_class[2][16], capture_global[2];
+ uint32_t wa_klv_addr_lo, wa_klv_addr_hi, wa_klv_size, reserved[11];
+} __attribute__((packed));
+struct G15GucPolicies70 {uint32_t submission_queue_depth[16], dpc_promote_time, is_valid, max_num_work_items, global_flags, reserved[4];} __attribute__((packed));
+struct G15GucSysInfo70 {uint8_t mapping_table[16][32]; uint32_t engine_enabled_masks[16], generic_gt_sysinfo[16];} __attribute__((packed));
+struct G15GucAdsBlob70 {G15GucAds70 ads; G15GucPolicies70 policies; G15GucSysInfo70 system_info; uint8_t engine_usage[16*32*32];} __attribute__((packed));
+static_assert(sizeof(G15GucAds70)==0x11DC,"guc_ads 70");
+static_assert(sizeof(G15GucPolicies70)==0x60 && sizeof(G15GucSysInfo70)==0x280,"policies/sysinfo 70");
+static_assert(sizeof(G15GucAdsBlob70)==0x54BC,"ads blob 70");
+static void *(*g15SmbWithOptions)(void *task,unsigned long size,unsigned int opt,unsigned int x) {};
+static uint64_t (*g15SmbVa)(const void *buf) {};
+static uint64_t (*g15MbGpuVa)(const void *buf) {};
+static void (*g15AccelTransferOwn)(void *accel,const void *buf,int dir) {};
+static void *g15Ads70Buf {};
+// Monta o ADS 70 e grava os 6 parametros de boot (layout 70: LOG, WA, FEATURE, DEBUG, ADS, DEVID) em this+0x8C, que o
+// loadGuCBinary copia para SOFT_SCRATCH(1..6). Estado em g15Guc70Rec[9]: 1 ok, 2 sem funcoes, 3 sem buffer, 4 endereco.
+static void g15Ads70Build(void *guc,volatile uint8_t *mmio) {
+ auto &rec=g15Guc70Rec;
+ auto accel=*reinterpret_cast<uint8_t **>(static_cast<uint8_t *>(guc)+0x38);
+ if(!accel || !g15SmbWithOptions || !g15SmbVa || !g15MbGpuVa){rec[9]=2;return;}
+ constexpr uint32_t P=0x1000;
+ auto al=[](uint32_t v){return (v+0xFFFU)&~0xFFFU;};
+ // tamanhos de contexto do Gen12 (i915 intel_engine_context_size): RCS 14 paginas, demais 2; LRC_SKIP = PPHWSP + 80 dw
+ const uint32_t rcsCtx=14*P, xcsCtx=2*P, skip=P+80*4;
+ const uint32_t goldOff=al(sizeof(G15GucAdsBlob70)), goldSz=rcsCtx+3*xcsCtx;
+ const uint32_t klvOff=al(goldOff+goldSz), capOff=klvOff+P, privOff=capOff+P, privSz=al(g15Guc70Priv);
+ const uint32_t logOff=privOff+privSz, logSz=P+0x10000+0x2000+0x100000, total=logOff+logSz;
+ auto buf=g15SmbWithOptions(*reinterpret_cast<void **>(accel+0x150),total,2,0);
+ if(!buf){rec[9]=3;return;}
+ auto va=reinterpret_cast<uint8_t *>(g15SmbVa(buf)); const uint64_t gva=g15MbGpuVa(buf);
+ rec[0]=static_cast<uint32_t>(gva); rec[1]=total; rec[2]=static_cast<uint32_t>(gva+logOff); rec[3]=privOff;
+ if(!va || (gva&0xFFF) || gva+total>0xFEE00000ULL){rec[9]=4;return;}
+ g15Ads70Buf=buf;
+ bzero(va,total);
+ const uint32_t base=static_cast<uint32_t>(gva);
+ auto b=reinterpret_cast<G15GucAdsBlob70 *>(va);
+ // politicas globais (guc_policies_init): reset de motor ligado
+ b->policies.dpc_promote_time=500000; b->policies.max_num_work_items=15; b->policies.global_flags=0; b->policies.is_valid=1;
+ // motores: fusivel 0x9140 (bits = desligado), ADL-S tem VCS0/VCS2 e VECS0; A78B: VCS0, VECS0
+ uint32_t vd=1,ve=1,dbs=0;
+ if(mmio) {
+  const uint32_t fuse=*reinterpret_cast<volatile uint32_t *>(mmio+0x9140); rec[5]=fuse;
+  if(fuse!=~0U){vd=(~fuse&0xFF)&0x05;ve=(~(fuse>>16)&0xF)&0x01;if(!vd)vd=1;if(!ve)ve=1;}
+  dbs=*reinterpret_cast<volatile uint32_t *>(mmio+0xD08);   // GEN12_DIST_DBS_POPULATED
+ }
+ rec[6]=vd; rec[7]=ve; rec[8]=dbs;
+ auto &si=b->system_info;
+ memset(si.mapping_table,32,sizeof(si.mapping_table));       // GUC_MAX_INSTANCES_PER_CLASS = invalido
+ const uint32_t masks[5] {1,vd,ve,1,0};                        // classes GuC: RENDER, VIDEO, VIDEOENHANCE, BLITTER, COMPUTE
+ for(int c=0;c<5;++c) {
+  si.engine_enabled_masks[c]=masks[c];
+  int logical=0; for(int i=0;i<32;++i)if(masks[c]&(1U<<i))si.mapping_table[c][logical++]=static_cast<uint8_t>(i);
+ }
+ si.generic_gt_sysinfo[0]=1;                                    // SLICE_ENABLED
+ si.generic_gt_sysinfo[1]=vd&0x55;                              // VDBOX_SFC_SUPPORT_MASK (VCS pares)
+ if(dbs!=~0U)si.generic_gt_sysinfo[2]=((dbs>>16)&0xFF)+1;       // DOORBELL_COUNT_PER_SQIDI
+ // golden contexts: ordem das classes do i915 (render, video, videoenhance, copy) -> classe GuC 0,1,2,3
+ uint32_t g=base+goldOff;
+ const uint8_t order[4] {0,1,2,3};
+ for(auto c:order){if(!masks[c])continue;const uint32_t sz=c==0?rcsCtx:xcsCtx;
+  b->ads.golden_context_lrca[c]=g; b->ads.eng_state_size[c]=sz-skip; g+=sz;}
+ // capture: tudo aponta para a pagina nula (cabecalho com 0 descritores)
+ const uint32_t nul=base+capOff;
+ for(int i=0;i<2;++i){for(int j=0;j<16;++j){b->ads.capture_instance[i][j]=nul;b->ads.capture_class[i][j]=nul;}b->ads.capture_global[i]=nul;}
+ b->ads.scheduler_policies=base+offsetof(G15GucAdsBlob70,policies);
+ b->ads.gt_system_info=base+offsetof(G15GucAdsBlob70,system_info);
+ b->ads.private_data=base+privOff;
+ g15Guc70LogVa=reinterpret_cast<volatile uint32_t *>(va+logOff);
+ // DEVID = (device << 16) | revisao, do IOPCIDevice
+ uint32_t devid=0xA78B0000U;
+ if(auto pci=OSDynamicCast(IOPCIDevice,reinterpret_cast<IOService *>(accel)->getProvider()))
+  devid=(static_cast<uint32_t>(pci->configRead16(kIOPCIConfigDeviceID))<<16)|pci->configRead8(kIOPCIConfigRevisionID);
+ rec[4]=devid;
+ const uint32_t logG=base+logOff;
+ uint32_t prm[6];
+ prm[0]=1U|2U|4U|(1U<<4)|(15U<<6)|(0U<<10)|(logG&~0xFFFU);     // LOG: VALID|HALF_FULL|CAPTURE_1M, crash 8K, debug 64K, capture 1M
+ prm[1]=(1U<<14)|(1U<<18)|(((g15Guc70Ver>>8)&0xFF)>=7?(1U<<22):0); // WA: PRE_PARSER, POLLCS, TSC_CHECK_ON_RC6 (70.7+)
+ if(checkKernelArgument("-wex-g15-gucwa-off"))prm[1]=0;
+ prm[2]=0;                                                      // FEATURE: escalonador ligado, sem SLPC
+ prm[3]=0;                                                      // DEBUG: verbosidade baixa, log ligado
+ prm[4]=(base>>12)<<1;                                          // ADS
+ prm[5]=devid;                                                  // DEVID
+ auto dst=reinterpret_cast<uint32_t *>(static_cast<uint8_t *>(guc)+0x8C);
+ for(int i=0;i<6;++i){dst[i]=prm[i];rec[10+i]=prm[i];}
+ __asm__ volatile("mfence":::"memory");
+ if(g15AccelTransferOwn && (*reinterpret_cast<volatile uint32_t *>(accel+0x1190)&0x20))g15AccelTransferOwn(accel,buf,1);
+ rec[9]=1;
+}
+
 // G15 (28/11, v13): IGHardwareGuC::setupAdditionalDataStructs monta o ADS do GuC com gt_system_info em ADS+0x80
 // (layout do i915 5.6/GuC 33-35: slice, rcs, reserved, bcs, vdbox_enable_mask, vdbox_sfc_support_mask, vebox_enable_mask)
 // e grava 0 nas mascaras de video: o GuC acha que nao ha VCS/VECS e nunca escalona video (gpu_stamp=0 no stampIdx 3).
@@ -4358,6 +4525,13 @@ static uint64_t g15EvtTimeoutWrap(void *self,uint64_t idx,uint64_t c,uint64_t d,
 static mach_vm_address_t g15AdsOrg {};
 static uint64_t g15AdsWrap(void *guc) {
  const uint64_t r=reinterpret_cast<uint64_t(*)(void *)>(g15AdsOrg)(guc);
+ if(g15Guc70On && guc) {   // etapa 1 do GuC 70: ADS e parametros proprios (o ADS 33 da Apple fica sem uso)
+  auto accel=*reinterpret_cast<uint8_t **>(static_cast<uint8_t *>(guc)+0x38);
+  g15HangMmio=accel ? *reinterpret_cast<volatile uint8_t **>(accel+0x1240) : nullptr;
+  if(r&0xFF)g15Ads70Build(guc,g15HangMmio);
+  IORegistryEntry::getRegistryRoot()->setProperty("G15GucAds70",g15Guc70Rec,sizeof(g15Guc70Rec));
+  return r;
+ }
  uint32_t rec[6] {0xFFFFFFFF,0,0,0,0,0};
  if(guc && !checkKernelArgument("-wex-g15-ads-off")) {
   auto buf=*reinterpret_cast<uint8_t **>(static_cast<uint8_t *>(guc)+0x9E8);
@@ -4410,9 +4584,24 @@ __attribute__((noinline)) static void g15Sched4Diag(KernelPatcher &patcher,size_
  }
  IORegistryEntry::getRegistryRoot()->setProperty("G15Sched4Diag",state);
  SYSLOG("igfx","G15 sched4 diag v2: %s",state);
- const char *g35=g15Guc35Swap(patcher,address,size);
- IORegistryEntry::getRegistryRoot()->setProperty("G15Guc35",g35);
- SYSLOG("igfx","G15 GuC 35.2.0: %s",g35);
+ if(checkKernelArgument("-wex-g15-guc70")) {
+  // etapa 1 do GuC 70: troca pelo 70, ADS/parametros 70 no g15AdsWrap e panic de diagnostico logo depois do READY
+  g15SmbWithOptions=reinterpret_cast<decltype(g15SmbWithOptions)>(patcher.solveSymbol<mach_vm_address_t>(index,
+   "__ZN20IGSharedMappedBuffer11withOptionsEP11IGAccelTaskmjj",address,size));patcher.clearError();
+  g15SmbVa=reinterpret_cast<decltype(g15SmbVa)>(patcher.solveSymbol<mach_vm_address_t>(index,
+   "__ZNK20IGSharedMappedBuffer17getVirtualAddressEv",address,size));patcher.clearError();
+  g15MbGpuVa=reinterpret_cast<decltype(g15MbGpuVa)>(patcher.solveSymbol<mach_vm_address_t>(index,
+   "__ZNK14IGMappedBuffer20getGPUVirtualAddressEv",address,size));patcher.clearError();
+  g15AccelTransferOwn=reinterpret_cast<decltype(g15AccelTransferOwn)>(patcher.solveSymbol<mach_vm_address_t>(index,
+   "__ZN16IntelAccelerator17transferOwnershipEPK20IGSharedMappedBufferi",address,size));patcher.clearError();
+  const char *g70=g15Guc70Swap(patcher,address,size);
+  IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70",g70);
+  SYSLOG("igfx","G15 GuC 70: %s",g70);
+ } else {
+  const char *g35=g15Guc35Swap(patcher,address,size);
+  IORegistryEntry::getRegistryRoot()->setProperty("G15Guc35",g35);
+  SYSLOG("igfx","G15 GuC 35.2.0: %s",g35);
+ }
  // G15 (28/11, v12): o -wex-g15-noccs so era aplicado em installTGLCSB12 (bloco do host). No modo GuC o CCS ficava
  // ligado (EnableMultiContext=1) e o RCS+CCS travavam juntos (v11, 02:55). Mesmo patch da chave aqui.
  {
