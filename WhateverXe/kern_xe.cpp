@@ -4320,19 +4320,19 @@ static uint64_t g15EvtTimeoutWrap(void *self,uint64_t idx,uint64_t c,uint64_t d,
   const uint32_t guc=r(0xC000),dw0=r(0x190018),dw1=r(0x19001C);
   // v15: falha de pagina (GEN12_RING_FAULT_REG 0xCEC4, FAULT_TLB_DATA0/1 0xCEB8/0xCEBC) e erro/inicio do BCS
   const uint32_t flt=r(0xCEC4),fd0=r(0xCEB8),fd1=r(0xCEBC),bes=r(0x220B8),bei=r(0x220B0),bst=r(0x22038),bctl=r(0x2203C),
-   bacthdu=r(0x2205C),gs0=r(0xC180),gs1=r(0xC184);
+   bacthdu=r(0x2205C),gs0=r(0xC180),gs1=r(0xC184),gp1=r(0xC188),gp2=r(0xC18C),gp3=r(0xC190),gp4=r(0xC194),gp5=r(0xC198);
   uint32_t rec[30] {static_cast<uint32_t>(idx),guc,dw0};
   for(int i=0;i<3;++i)for(int j=0;j<9;++j)rec[3+i*9+j]=v[i][j];
   IORegistryEntry::getRegistryRoot()->setProperty("G15GucHang",rec,sizeof(rec));
   if(!checkKernelArgument("-wex-g15-sched4-hangok"))
    panic("G15 GuC hang idx=%u guc=%08x dw0=%08x dw1=%08x | RCS h=%x t=%x acthd=%x ipehr=%08x idone=%08x bb=%x mi=%x els=%08x:%08x"
     " | BCS h=%x t=%x acthd=%x ipehr=%08x idone=%08x bb=%x mi=%x els=%08x:%08x | VCS h=%x t=%x acthd=%x ipehr=%08x idone=%08x"
-    " bb=%x mi=%x els=%08x:%08x | FAULT %08x tlb=%08x:%08x | BCS esr=%08x eir=%08x start=%08x ctl=%08x acthdu=%x | gs %08x %08x",
+    " bb=%x mi=%x els=%08x:%08x | FAULT %08x tlb=%08x:%08x | BCS esr=%08x eir=%08x start=%08x ctl=%08x acthdu=%x | gs %08x prm %08x %08x %08x %08x %08x %08x",
     static_cast<unsigned>(idx),guc,dw0,dw1,
     v[0][0],v[0][1],v[0][2],v[0][3],v[0][4],v[0][5],v[0][6],v[0][7],v[0][8],
     v[1][0],v[1][1],v[1][2],v[1][3],v[1][4],v[1][5],v[1][6],v[1][7],v[1][8],
     v[2][0],v[2][1],v[2][2],v[2][3],v[2][4],v[2][5],v[2][6],v[2][7],v[2][8],
-    flt,fd0,fd1,bes,bei,bst,bctl,bacthdu,gs0,gs1);
+    flt,fd0,fd1,bes,bei,bst,bctl,bacthdu,gs0,gs1,gp1,gp2,gp3,gp4,gp5);
  }
  return reinterpret_cast<uint64_t(*)(void *,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t)>(g15EvtTimeoutOrg)(self,idx,c,d,e,f);
 }
@@ -4358,6 +4358,17 @@ static uint64_t g15AdsWrap(void *guc) {
   }
  }
  IORegistryEntry::getRegistryRoot()->setProperty("G15GucAds",rec,sizeof(rec));
+ // v16: parametros de boot do GuC em this+0x8C (copiados para SOFT_SCRATCH 0xC184.. no loadGuCBinary, depois deste
+ // ponto). Layout da interface 33+ = 70: [0] LOG, [1] WA, [2] FEATURE, [3] DEBUG, [4] ADS... Liga no [1] os WAs de Gen12
+ // que o i915 passa ao GuC: PRE_PARSER (bit 14, Wa_22011802037) e POLLCS (bit 18, Wa_22012773006). -wex-g15-gucwa-off.
+ if(guc) {
+  auto prm=reinterpret_cast<uint32_t *>(static_cast<uint8_t *>(guc)+0x8C);
+  uint32_t pr[12];
+  for(int i=0;i<6;++i)pr[i]=prm[i];
+  if(!checkKernelArgument("-wex-g15-gucwa-off"))prm[1]|=(1U<<14)|(1U<<18);
+  for(int i=0;i<6;++i)pr[6+i]=prm[i];
+  IORegistryEntry::getRegistryRoot()->setProperty("G15GucParams",pr,sizeof(pr));
+ }
  return r;
 }
 
