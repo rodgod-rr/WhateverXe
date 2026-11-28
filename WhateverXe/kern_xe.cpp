@@ -4316,6 +4316,21 @@ __attribute__((noinline)) static void g15Sched4Diag(KernelPatcher &patcher,size_
  const char *g35=g15Guc35Swap(patcher,address,size);
  IORegistryEntry::getRegistryRoot()->setProperty("G15Guc35",g35);
  SYSLOG("igfx","G15 GuC 35.2.0: %s",g35);
+ // G15 (28/11, v12): o -wex-g15-noccs so era aplicado em installTGLCSB12 (bloco do host). No modo GuC o CCS ficava
+ // ligado (EnableMultiContext=1) e o RCS+CCS travavam juntos (v11, 02:55). Mesmo patch da chave aqui.
+ if(checkKernelArgument("-wex-g15-noccs")) {
+  static const uint8_t f[]="EnableMultiContext",r[]="EnableMultiContexX";
+  auto site=reinterpret_cast<uint8_t *>(address+0x94AC6);
+  bool ok=size>0x94AC6+sizeof(f) && !memcmp(site,f,sizeof(f));
+  if(ok) {
+   KernelPatcher::LookupPatch patch {&kextIntelTGL,f,r,sizeof(f),1};
+   patcher.applyLookupPatch(&patch,site,sizeof(f)+1);
+   ok=!memcmp(site,r,sizeof(r));
+  }
+  patcher.clearError();
+  IORegistryEntry::getRegistryRoot()->setProperty("G15NoCCS",ok);
+  SYSLOG("igfx","G15 sched4 noccs: %s",ok?"ok":"FALHOU");
+ }
  g15Sched4Trace(patcher,index,address,size);
 }
 
