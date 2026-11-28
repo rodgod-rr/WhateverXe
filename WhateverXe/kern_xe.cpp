@@ -4359,13 +4359,14 @@ static uint64_t g15AdsWrap(void *guc) {
  }
  IORegistryEntry::getRegistryRoot()->setProperty("G15GucAds",rec,sizeof(rec));
  // v16: parametros de boot do GuC em this+0x8C (copiados para SOFT_SCRATCH 0xC184.. no loadGuCBinary, depois deste
- // ponto). Layout da interface 33+ = 70: [0] LOG, [1] WA, [2] FEATURE, [3] DEBUG, [4] ADS... Liga no [1] os WAs de Gen12
+ // ponto). Layout da interface 32-35 (i915 5.3/5.5): [0] CTXINFO, [1] LOG_PARAMS, [2] WA, [3] FEATURE, [4] DEBUG, [5] ADS
+ // (confirmado: a Apple grava ADS no [5] e deixa o [2] em 0). Liga no [2] os WAs de Gen12
  // que o i915 passa ao GuC: PRE_PARSER (bit 14, Wa_22011802037) e POLLCS (bit 18, Wa_22012773006). -wex-g15-gucwa-off.
  if(guc) {
   auto prm=reinterpret_cast<uint32_t *>(static_cast<uint8_t *>(guc)+0x8C);
   uint32_t pr[12];
   for(int i=0;i<6;++i)pr[i]=prm[i];
-  if(!checkKernelArgument("-wex-g15-gucwa-off"))prm[1]|=(1U<<14)|(1U<<18);
+  if(!checkKernelArgument("-wex-g15-gucwa-off"))prm[2]|=(1U<<14)|(1U<<18);
   for(int i=0;i<6;++i)pr[6+i]=prm[i];
   IORegistryEntry::getRegistryRoot()->setProperty("G15GucParams",pr,sizeof(pr));
  }
