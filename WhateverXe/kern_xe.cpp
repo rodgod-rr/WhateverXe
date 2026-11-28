@@ -16061,6 +16061,21 @@ void XE::tglObserveAccelerator(IOService *that, uint32_t stage, bool done, uint6
 		IORegistryEntry::getRegistryRoot()->setProperty(key, r, sizeof(r));
 	}
 	SYSLOG("igfx", "TGL accel stage=%u done=%u result=%llx detail=%llx", stage, done, result, detail);
+	// G15 (28/11): no teste do escalonador 4, dizer na tela qual escalonador ficou (bits 23-25 de accel+0x1190:
+	// 3 GuC Apple, 4 GuC Intel, 5 host = caiu no host) e o GUC_STATUS (MMIO 0xC000; ukernel f0 = GuC pronto).
+	if (stage == 4 && done && checkKernelArgument("-wex-g15-sched4")) {
+		auto a = reinterpret_cast<uint8_t *>(that);
+		const uint64_t flags = *reinterpret_cast<const uint64_t *>(a + 0x1190);
+		auto mmio = *reinterpret_cast<volatile uint8_t **>(a + 0x1240);
+		uint32_t st[3] {};
+		for (unsigned i = 0; mmio && i < 3; ++i) { st[i] = *reinterpret_cast<volatile uint32_t *>(mmio + 0xC000); IODelay(1000); }
+		const uint32_t sched = static_cast<uint32_t>((flags >> 23) & 7);
+		uint64_t rec[3] {sched, st[0], st[2]};
+		IORegistryEntry::getRegistryRoot()->setProperty("G15Sched4End", rec, sizeof(rec));
+		SYSLOG("igfx", "G15 sched4 fim: escalonador=%u (4=GuC Intel, 5=host) GUC_STATUS=%08x/%08x/%08x ukernel=%02x bootrom=%02x",
+			sched, st[0], st[1], st[2], (st[2] >> 8) & 0xFF, st[2] & 0xFE);
+		IOLog("G15 sched4 fim: escalonador=%u GUC_STATUS=%08x ukernel=%02x\n", sched, st[2], (st[2] >> 8) & 0xFF);
+	}
 	if (callbackXE->adlnDetected)
 		IOLog("AlderLakeN native stage=%u done=%u result=%llx detail=%llx\n",stage,done,result,detail);
 }
