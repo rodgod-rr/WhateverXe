@@ -15627,7 +15627,9 @@ bool XE::wrapTGLFramebufferStart(IOService *that, IOService *provider) {
  }
  // r88: use the native provider-workloop mode so IRQ registration does not
  // depend on a WindowServer framebuffer open after accelerator startup.
- if (callbackXE->tglAcceleratorRequested && g15DisplayFwGate()) {
+ // G15 (28/11, v7): o ThreadingMode volta a ser so do modo host. A v5 (sem acelerador, sem este bloco) bootou;
+ // v4/v6 (com ele) travaram logo depois de "TGL framebuffer start entered".
+ if (callbackXE->tglAcceleratorRequested && checkKernelArgument("-disablegfxfirmware")) {
   auto old=OSDynamicCast(OSDictionary,that->getProperty("FeatureControl"));
   auto features=old ? OSDictionary::withDictionary(old) : OSDictionary::withCapacity(1);
   auto mode=OSNumber::withNumber(0ULL,32);
