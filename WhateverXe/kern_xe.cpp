@@ -4169,6 +4169,14 @@ __attribute__((noinline)) static void g15PcBoot(KernelPatcher &patcher,size_t in
  IORegistryEntry::getRegistryRoot()->setProperty("G15PlaneFlipHook",ok);
  if(!ok)g15PcActive=0;                           // sem o gancho do flip o passo 1 nao e seguro: fica recusado
 }
+// G15 (28/11): no teste do escalonador 4 (-wex-g15-sched4, sem -disablegfxfirmware) os ganchos de DISPLAY do WEX
+// precisam continuar (IRQ do framebuffer, threading do controlador, capturas); sem eles o boot trava em pontos
+// aleatorios antes do acelerador. Os ganchos do escalonador de host (IGInterruptBridge/submit/wait/CSB/RPS/recuperacao)
+// continuam so com -disablegfxfirmware.
+static bool g15DisplayFwGate() {
+ return checkKernelArgument("-disablegfxfirmware") || checkKernelArgument("-wex-g15-sched4");
+}
+
 // G15 (28/11, docs/GUC-APPLE.md): diagnostico do escalonador 4. O IGHardwareGuC::loadGuCBinary panica sozinho
 // ("GUC Binary Load Failure", call _panic em 0x203e0) sem dizer o GUC_STATUS. v2: os 16 bytes de 0x203d5..0x203e4
 // (mov eax,[rax]; lea rdi,msg; xor eax,eax; call _panic) viram  mov rdi,rax; movabs rax,g15GuCFailPanic; call rax; nop.
@@ -13919,7 +13927,7 @@ bool XE::processKextFull(KernelPatcher &patcher, size_t index, mach_vm_address_t
 				IORegistryEntry::getRegistryRoot()->setProperty("TGLWEGHDCP1ObservationsRouted", routed);
 				patcher.clearError();
 			}
-			if (checkKernelArgument("-disablegfxfirmware")) {
+			if (g15DisplayFwGate()) {
 				KernelPatcher::RouteRequest irq[] {
 					{"__ZN31AppleIntelFramebufferController18hwEnableInterruptsEv",wrapTGLFBEnableIRQ,orgTGLFBEnableIRQ},
 					{"__ZN31AppleIntelFramebufferController13setupWorkLoopEP10IOWorkLoop",wrapTGLFBSetupIRQ,orgTGLFBSetupIRQ}
@@ -15561,10 +15569,15 @@ bool XE::wrapTGLFramebufferStart(IOService *that, IOService *provider) {
 
  // r88: use the native provider-workloop mode so IRQ registration does not
  // depend on a WindowServer framebuffer open after accelerator startup.
- if (callbackXE->tglAcceleratorRequested && checkKernelArgument("-disablegfxfirmware")) {
+ if (callbackXE->tglAcceleratorRequested && g15DisplayFwGate()) {
   auto old=OSDynamicCast(OSDictionary,that->getProperty("FeatureControl"));
   auto features=old ? OSDictionary::withDictionary(old) : OSDictionary::withCapacity(1);
   auto mode=OSNumber::withNumber(0ULL,32);
+  // G15 (28/11, sched4): sem -disablegfxfirmware o framebuffer le GFMPPFM (Info.plist = 2) e liga a gerencia de
+  // energia pelo GuC (accelWillLoadGuC/doPMWork espera fGucOnline). No teste, deixar 0 como com a flag.
+  if (features && checkKernelArgument("-wex-g15-sched4") && !checkKernelArgument("-disablegfxfirmware"))
+   if (auto zero=OSNumber::withNumber(0ULL,32)) {features->setObject("GFMPPFM",zero);zero->release();
+    IORegistryEntry::getRegistryRoot()->setProperty("G15Sched4FBGFMPPFM",0ULL,32);}
   const bool ok=provider && provider->getWorkLoop() && features && mode &&
    features->setObject("ThreadingMode",mode) && that->setProperty("FeatureControl",features);
   OSSafeReleaseNULL(mode);OSSafeReleaseNULL(features);
@@ -15575,7 +15588,7 @@ bool XE::wrapTGLFramebufferStart(IOService *that, IOService *provider) {
  callbackXE->tglPanelTimingBIOSValid=false;
  callbackXE->adlsPanelPWM={};
 	callbackXE->tglObservationController = that;
- if (checkKernelArgument("-disablegfxfirmware")) {
+ if (g15DisplayFwGate()) {
   auto live=OSSerializer::forTarget(nullptr,tglIRQLiveSerialize);
   if (live) {IORegistryEntry::getRegistryRoot()->setProperty("TGLIRQLive",live);live->release();}
   auto vm=OSSerializer::forTarget(nullptr,tglVMSerialize);
