@@ -4229,8 +4229,22 @@ static constexpr size_t g15TrCount=sizeof(g15TrNames)/sizeof(g15TrNames[0]);
 static mach_vm_address_t g15TrOrg[g15TrCount] {};
 static uint32_t g15TrSeen[g15TrCount] {};
 static uint32_t g15TrSeq {};
-static void g15GucApplyGtWa(volatile uint8_t *m);
 static volatile uint8_t *g15HangMmio;
+// v17: WAs de motor do G15GtWa para o modo GuC (copia autossuficiente; no host ficam em tglCSBInitialize).
+static void g15GucGtWaNow(volatile uint8_t *m) {
+ if(!m || checkKernelArgument("-wex-g15-gtwa-off"))return;
+ auto r=[&](uint32_t a){return *reinterpret_cast<volatile uint32_t *>(m+a);};
+ auto w=[&](uint32_t a,uint32_t v){*reinterpret_cast<volatile uint32_t *>(m+a)=v;(void)*reinterpret_cast<volatile uint32_t *>(m+a);};
+ w(0xA278,0x00010001);
+ bool fw=false;for(unsigned i=0;i<500 && !fw;++i){fw=r(0xD84)&1;if(!fw)IODelay(100);}
+ const uint32_t ff=r(0x20A0); if(ff!=~0U)w(0x20A0,ff|(1U<<19));
+ const uint32_t sel=r(0xFDC); if(sel!=~0U)w(0xFDC,sel|0x80000000U);
+ w(0xE4F4,(1U<<24)|(1U<<8)); w(0xE48C,(1U<<25)|(1U<<9)); w(0xE18C,(1U<<31)|(1U<<15));
+ if(sel!=~0U)w(0xFDC,sel);
+ uint32_t g[5] {static_cast<uint32_t>(fw),r(0x20A0),r(0xE4F4),r(0xE48C),r(0xE18C)};
+ IORegistryEntry::getRegistryRoot()->setProperty("G15GucGtWa",g,sizeof(g));
+ w(0xA278,0x00010000);
+}
 template <size_t I> static uint64_t g15TrWrap(uint64_t a,uint64_t b,uint64_t c,uint64_t d,uint64_t e,uint64_t f) {
  const uint32_t n=__atomic_add_fetch(&g15TrSeen[I],1,__ATOMIC_RELAXED);
  const uint32_t q=__atomic_add_fetch(&g15TrSeq,1,__ATOMIC_RELAXED);
@@ -4239,7 +4253,7 @@ template <size_t I> static uint64_t g15TrWrap(uint64_t a,uint64_t b,uint64_t c,u
  if(n<=3)SYSLOG("igfx","G15 rastro #%u <%s = %llx",q,g15TrNames[I]+3,r);
  // v17: IGGarbageCollector::enable (indice 15) e a ultima etapa do startGraphicsEngine e roda no modo GuC: aplica ali os
  // WAs de motor do G15GtWa (no host so entram pelo tglCSBInitialize, que nao roda com GuC).
- if(I==15 && n==1)g15GucApplyGtWa(g15HangMmio);
+ if(I==15 && n==1)g15GucGtWaNow(g15HangMmio);
  return r;
 }
 template <size_t... I> struct g15TrSeq_ {};
@@ -4308,7 +4322,6 @@ __attribute__((noinline)) static const char *g15Guc35Swap(KernelPatcher &patcher
 // G15 (28/11, v14): no modo GuC, quando um stamp estoura (IGAccelEventMachine::eventTimeout), le os motores e o GuC e
 // panica com os valores (o log unificado nao guarda as linhas do WEX; o panic fica salvo). -wex-g15-sched4-hangok so
 // registra (G15GucHang) e segue.
-static volatile uint8_t *g15HangMmio;
 static mach_vm_address_t g15EvtTimeoutOrg {};
 static uint64_t g15EvtTimeoutWrap(void *self,uint64_t idx,uint64_t c,uint64_t d,uint64_t e,uint64_t f) {
  auto m=g15HangMmio;
