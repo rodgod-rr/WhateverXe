@@ -4169,6 +4169,52 @@ __attribute__((noinline)) static void g15PcBoot(KernelPatcher &patcher,size_t in
  IORegistryEntry::getRegistryRoot()->setProperty("G15PlaneFlipHook",ok);
  if(!ok)g15PcActive=0;                           // sem o gancho do flip o passo 1 nao e seguro: fica recusado
 }
+// G15 (28/11, docs/GUC-APPLE.md): diagnostico do escalonador 4. O IGHardwareGuC::loadGuCBinary panica sozinho
+// ("GUC Binary Load Failure", 0x203e0) sem dizer o GUC_STATUS. Aqui: o panic dele vira retorno de falha (jmp para o
+// caminho "return false" em 0x203c0) e o gancho le os registradores do GuC (forcewake ainda pego pelo driver nesse
+// caminho) e publica G15Sched4GuC. Padrao: panica com os valores na mensagem (ficam no relatorio). Com
+// -wex-g15-sched4-fallback, so registra e deixa o driver cair no host (sem os ganchos de host do WEX).
+static mach_vm_address_t g15HwGuCLoadOrg {};
+static bool g15HwGuCLoadWrap(void *guc) {
+ const bool ok=FunctionCast(g15HwGuCLoadWrap,g15HwGuCLoadOrg)(guc);
+ static const uint32_t regs[] {0xC000,0xC050,0xC340,0xC314,0xC064,0xC180,0xC184,0xC300,0xC304};
+ uint32_t v[arrsize(regs)] {};
+ auto accel=guc ? *reinterpret_cast<uint8_t **>(static_cast<uint8_t *>(guc)+0x38) : nullptr;
+ auto mmio=accel ? *reinterpret_cast<volatile uint8_t **>(accel+0x1240) : nullptr;
+ if(mmio)for(size_t i=0;i<arrsize(regs);++i)v[i]=*reinterpret_cast<volatile uint32_t *>(mmio+regs[i]);
+ IORegistryEntry::getRegistryRoot()->setProperty("G15Sched4GuC",v,sizeof(v));
+ IORegistryEntry::getRegistryRoot()->setProperty("G15Sched4GuCLoad",ok);
+ SYSLOG("igfx","G15 sched4 GuC load %s: STATUS c000=%08x (bootrom %02x ukernel %02x) WOPCM c050=%08x c340=%08x DMA c314=%08x "
+  "SHIM c064=%08x SCRATCH c180=%08x c184=%08x DMA_ADDR c300=%08x c304=%08x",ok?"ok":"FALHOU",v[0],v[0]&0xFE,(v[0]>>8)&0xFF,
+  v[1],v[2],v[3],v[4],v[5],v[6],v[7],v[8]);
+ if(!ok && !checkKernelArgument("-wex-g15-sched4-fallback"))
+  panic("G15 sched4: GuC v33 nao subiu. c000=%08x (bootrom %02x ukernel %02x; RSA falhou = bootrom a0, pronto = ukernel f0) "
+   "c050=%08x c340=%08x c314=%08x c064=%08x c180=%08x c184=%08x c300=%08x c304=%08x",v[0],v[0]&0xFE,(v[0]>>8)&0xFF,
+   v[1],v[2],v[3],v[4],v[5],v[6],v[7],v[8]);
+ return ok;
+}
+__attribute__((noinline)) static void g15Sched4Diag(KernelPatcher &patcher,size_t index,mach_vm_address_t address,size_t size) {
+ if(!checkKernelArgument("-wex-g15-sched4") || checkKernelArgument("-disablegfxfirmware"))return;
+ const char *state="SymbolMismatch";
+ const auto fn=patcher.solveSymbol<mach_vm_address_t>(index,"__ZN13IGHardwareGuC13loadGuCBinaryEv",address,size);
+ patcher.clearError();
+ // 0x203d5: mov eax,[rax]; lea rdi,[panic msg] ... call _panic.  0x203c0: xor r15d,r15d (return false).
+ static const uint8_t before[] {0x8b,0x00,0x48,0x8d,0x3d,0x50,0x36,0x07,0x00,0x31,0xc0,0xe8};
+ static const uint8_t after[]  {0x8b,0x00,0xeb,0xe7,0x3d,0x50,0x36,0x07,0x00,0x31,0xc0,0xe8};
+ if(fn==address+0x20102 && size>0x203e5 && !memcmp(reinterpret_cast<void *>(address+0x203d5),before,sizeof(before)) &&
+    !memcmp(reinterpret_cast<void *>(address+0x203c0),"\x45\x31\xff",3)) {
+  auto site=reinterpret_cast<uint8_t *>(address+0x203d5);
+  KernelPatcher::LookupPatch patch {&kextIntelTGL,before,after,sizeof(before),1};
+  patcher.applyLookupPatch(&patch,site,sizeof(before)+1);
+  const bool patched=!memcmp(site,after,sizeof(after));patcher.clearError();
+  KernelPatcher::RouteRequest req("__ZN13IGHardwareGuC13loadGuCBinaryEv",g15HwGuCLoadWrap,g15HwGuCLoadOrg);
+  const bool routed=patcher.routeMultiple(index,&req,1,address,size);patcher.clearError();
+  state=patched&&routed?"Ready":patched?"PatchedNotRouted":"PatchFailed";
+ }
+ IORegistryEntry::getRegistryRoot()->setProperty("G15Sched4Diag",state);
+ SYSLOG("igfx","G15 sched4 diag: %s",state);
+}
+
 __attribute__((noinline)) static void g15PsrBoot(KernelPatcher &patcher,size_t index,mach_vm_address_t address,size_t size,bool fastWrRouted) {
  uint32_t psr=0;
  if(!PE_parse_boot_argn("wexg15psr",&psr,sizeof(psr)))return;
@@ -12758,6 +12804,7 @@ bool XE::processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_add
 			patcher.clearError();
 			const bool gucOK = patcher.routeMultiple(index, gucRequests, arrsize(gucRequests), address, size);
 			IORegistryEntry::getRegistryRoot()->setProperty("TGLGuCDiagnosticRouted", gucOK);
+			g15Sched4Diag(patcher,index,address,size); // G15: so com -wex-g15-sched4 e sem -disablegfxfirmware
 			// Guard every byte of the replaced straight-line write block; resume
 			// before its first branch. Never relocate a branch or kernel wait call.
 			const uint8_t dmaWrites[] {0x44,0x89,0xAF,0x10,0xC3,0,0,0x44,0x89,0xBF,0,0xC3,0,0,
