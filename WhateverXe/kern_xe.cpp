@@ -4251,9 +4251,10 @@ template <size_t I> static uint64_t g15TrWrap(uint64_t a,uint64_t b,uint64_t c,u
  if(n<=3)SYSLOG("igfx","G15 rastro #%u >%s",q,g15TrNames[I]+3);
  const uint64_t r=reinterpret_cast<uint64_t(*)(uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t)>(g15TrOrg[I])(a,b,c,d,e,f);
  if(n<=3)SYSLOG("igfx","G15 rastro #%u <%s = %llx",q,g15TrNames[I]+3,r);
- // v17: IGGarbageCollector::enable (indice 15) e a ultima etapa do startGraphicsEngine e roda no modo GuC: aplica ali os
+ // v17: o IGGarbageCollector::enable (15) nao rodou no GuC; v17b usa o createUkContext (10). Aplica ali os
  // WAs de motor do G15GtWa (no host so entram pelo tglCSBInitialize, que nao roda com GuC).
- if(I==15 && n==1)g15GucGtWaNow(g15HangMmio);
+ if(I==10 && n==1)g15GucGtWaNow(g15HangMmio); // createUkContext: roda logo depois do GuC pronto (v17b)
+ if(n<=3)IORegistryEntry::getRegistryRoot()->setProperty("G15Sched4TraceSeen",g15TrSeen,sizeof(g15TrSeen));
  return r;
 }
 template <size_t... I> struct g15TrSeq_ {};
