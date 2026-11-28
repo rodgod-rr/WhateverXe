@@ -3687,14 +3687,34 @@ static void g15DcFastWr(void *a,unsigned long reg,uint32_t v) {
 // frame change" no dmesg a cada 0,5 s). Antes da espera, com o PSR fora do ocioso, uma escrita em CURSURFLIVE do pipe A
 // forca a saida (psr_force_hw_tracking_exit do i915 em skl+); o PSR volta sozinho depois dos quadros parados.
 // debug.g15vbl=0 desliga o chute (comparacao); contadores e quem chama (desvio no kext) em debug.g15psr_info.
+// G15 (27/11): o chute deixou de bastar (27/11: 259 chutes, 254 "Wait for VBL timed out" no boot; em 14/11 eram 3 em 75).
+// Com o PSR ativo, depois do chute espera o contador do pipe A andar ate G15VblKickUs; se nao andar, devolve 0 sem
+// chamar o original (como as saidas da propria Apple no inicio do hwWaitForVBlank: pipe desligado, flag do FB). O
+// original so estouraria 500 ms e seguiria igual; o flip com PSR sai pelo rastreio do hardware. So no FB 0 (eDP, pipe A).
+// Registra o estado do PSR (0x60840[31:29]) no chute e depois da espera sem sucesso, para achar por que o chute falha.
+// debug.g15vbl=2 volta ao comportamento antigo (chute e espera original).
 static mach_vm_address_t g15OrgWaitVbl=0,g15FbBase=0;
-static volatile uint32_t g15VblWaits=0,g15VblKicks=0,g15VblKick=1;
-static uint32_t g15VblWho[4]={},g15VblWhoN[4]={};
+static volatile uint32_t g15VblWaits=0,g15VblKicks=0,g15VblKick=1,g15VblWoke=0,g15VblSkips=0;
+static uint32_t g15VblWho[4]={},g15VblWhoN[4]={},g15VblStIn[8]={},g15VblStOut[8]={};
+static constexpr uint32_t G15VblKickUs=20000;
 static int g15WaitVbl(void *that,void *fb,uint32_t arg) {
  __sync_fetch_and_add(&g15VblWaits,1);
  if(g15VblKick && g15PsrOn && that==g15Psr.ctl && g15Psr.rd && g15Psr.wr) {
   const uint32_t st=g15PsrR(0x60840);
-  if(st!=~0U && (st&0xE0000000U)){g15PsrW(0x700AC,0);__sync_fetch_and_add(&g15VblKicks,1);}
+  if(st!=~0U && (st&0xE0000000U)){
+   const uint32_t f0=g15PsrR(0x70040);
+   g15PsrW(0x700AC,0);__sync_fetch_and_add(&g15VblKicks,1);g15VblStIn[st>>29]++;
+   if(g15VblKick==1 && fb && *reinterpret_cast<uint32_t *>(static_cast<uint8_t *>(fb)+0x1DC)==0) {
+    bool woke=false;
+    for(uint32_t us=0;us<G15VblKickUs;us+=250){IODelay(250);if(g15PsrR(0x70040)!=f0){woke=true;break;}}
+    if(woke)__sync_fetch_and_add(&g15VblWoke,1);
+    else {
+     const uint32_t s2=g15PsrR(0x60840);if(s2!=~0U)g15VblStOut[s2>>29]++;
+     __sync_fetch_and_add(&g15VblSkips,1);
+     return 0;
+    }
+   }
+  }
  }
  const uint32_t who=static_cast<uint32_t>(reinterpret_cast<uintptr_t>(__builtin_return_address(0))-g15FbBase);
  for(unsigned i=0;i<4;++i){
@@ -3706,7 +3726,7 @@ static int g15WaitVbl(void *that,void *fb,uint32_t arg) {
 static int g15VblSysctl SYSCTL_HANDLER_ARGS {
  (void)arg1;(void)arg2;
  int v=static_cast<int>(g15VblKick);const int e=sysctl_handle_int(oidp,&v,0,req);
- if(!e && req->newptr)g15VblKick=v?1:0;
+ if(!e && req->newptr)g15VblKick=(v==1 || v==2)?static_cast<uint32_t>(v):0;
  return e;
 }
 SYSCTL_PROC(_debug,OID_AUTO,g15vbl,CTLTYPE_INT|CTLFLAG_RW|CTLFLAG_ANYBODY|CTLFLAG_LOCKED,nullptr,0,g15VblSysctl,"I","");
@@ -4321,6 +4341,9 @@ static int g15PsrSysctlInfo SYSCTL_HANDLER_ARGS {
  if(n>0 && n<static_cast<int>(sizeof(buf))-160)n+=snprintf(buf+n,sizeof(buf)-n," | vbl chute=%u esperas=%u chutes=%u frm=%u quem=%x:%u %x:%u %x:%u %x:%u",
   g15VblKick,g15VblWaits,g15VblKicks,(g15Psr.ctl && g15Psr.rd)?g15PsrR(0x70040):0,g15VblWho[0],g15VblWhoN[0],g15VblWho[1],g15VblWhoN[1],
   g15VblWho[2],g15VblWhoN[2],g15VblWho[3],g15VblWhoN[3]);
+ if(n>0 && n<static_cast<int>(sizeof(buf))-160)n+=snprintf(buf+n,sizeof(buf)-n," acordou=%u pulou=%u st_chute=%u,%u,%u,%u,%u,%u,%u st_pulo=%u,%u,%u,%u,%u,%u,%u",
+  g15VblWoke,g15VblSkips,g15VblStIn[1],g15VblStIn[2],g15VblStIn[3],g15VblStIn[4],g15VblStIn[5],g15VblStIn[6],g15VblStIn[7],
+  g15VblStOut[0],g15VblStOut[1],g15VblStOut[2],g15VblStOut[3],g15VblStOut[4],g15VblStOut[5],g15VblStOut[6]);
  IOLockUnlock(g15PsrLock);
  if(n<0)n=0;if(n>=static_cast<int>(sizeof(buf)))n=sizeof(buf)-1;
  return SYSCTL_OUT(req,buf,n+1);
