@@ -4300,6 +4300,37 @@ __attribute__((noinline)) static const char *g15Guc35Swap(KernelPatcher &patcher
 // e grava 0 nas mascaras de video: o GuC acha que nao ha VCS/VECS e nunca escalona video (gpu_stamp=0 no stampIdx 3).
 // Aqui, depois do original, grava as mascaras dos fusiveis (0x9140 VDBox/VEBox; A78B: 0x10001 -> VCS0, VECS0).
 // O buffer do ADS esta em this+0x9E8; IGSharedMappedBuffer::getVirtualAddress = load em +0x38. -wex-g15-ads-off desliga.
+// G15 (28/11, v14): no modo GuC, quando um stamp estoura (IGAccelEventMachine::eventTimeout), le os motores e o GuC e
+// panica com os valores (o log unificado nao guarda as linhas do WEX; o panic fica salvo). -wex-g15-sched4-hangok so
+// registra (G15GucHang) e segue.
+static volatile uint8_t *g15HangMmio {};
+static mach_vm_address_t g15EvtTimeoutOrg {};
+static uint64_t g15EvtTimeoutWrap(void *self,uint64_t idx,uint64_t c,uint64_t d,uint64_t e,uint64_t f) {
+ auto m=g15HangMmio;
+ if(m) {
+  auto r=[&](uint32_t a){return *reinterpret_cast<volatile uint32_t *>(m+a);};
+  auto w=[&](uint32_t a,uint32_t v){*reinterpret_cast<volatile uint32_t *>(m+a)=v;};
+  w(0xA188,0x00010001);w(0xA278,0x00010001);w(0xA540,0x00010001);w(0xA560,0x00010001);IODelay(200);
+  struct E{const char *n;uint32_t b;};
+  static const E eng[] {{"RCS",0x2000},{"BCS",0x22000},{"VCS",0x1C0000}};
+  uint32_t v[3][9];
+  for(int i=0;i<3;++i){auto b=eng[i].b;
+   const uint32_t regs[9] {b+0x34,b+0x30,b+0x74,b+0x68,b+0x6C,b+0x110,b+0x9C,b+0x234,b+0x238};
+   for(int j=0;j<9;++j)v[i][j]=r(regs[j]);}
+  const uint32_t guc=r(0xC000),dw0=r(0x190018),dw1=r(0x19001C);
+  uint32_t rec[30] {static_cast<uint32_t>(idx),guc,dw0};
+  for(int i=0;i<3;++i)for(int j=0;j<9;++j)rec[3+i*9+j]=v[i][j];
+  IORegistryEntry::getRegistryRoot()->setProperty("G15GucHang",rec,sizeof(rec));
+  if(!checkKernelArgument("-wex-g15-sched4-hangok"))
+   panic("G15 GuC hang idx=%u guc=%08x dw0=%08x dw1=%08x | RCS h=%x t=%x acthd=%x ipehr=%08x idone=%08x bb=%x mi=%x els=%08x:%08x"
+    " | BCS h=%x t=%x acthd=%x ipehr=%08x idone=%08x bb=%x mi=%x els=%08x:%08x | VCS h=%x t=%x acthd=%x ipehr=%08x idone=%08x"
+    " bb=%x mi=%x els=%08x:%08x",static_cast<unsigned>(idx),guc,dw0,dw1,
+    v[0][0],v[0][1],v[0][2],v[0][3],v[0][4],v[0][5],v[0][6],v[0][7],v[0][8],
+    v[1][0],v[1][1],v[1][2],v[1][3],v[1][4],v[1][5],v[1][6],v[1][7],v[1][8],
+    v[2][0],v[2][1],v[2][2],v[2][3],v[2][4],v[2][5],v[2][6],v[2][7],v[2][8]);
+ }
+ return reinterpret_cast<uint64_t(*)(void *,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t)>(g15EvtTimeoutOrg)(self,idx,c,d,e,f);
+}
 static mach_vm_address_t g15AdsOrg {};
 static uint64_t g15AdsWrap(void *guc) {
  const uint64_t r=reinterpret_cast<uint64_t(*)(void *)>(g15AdsOrg)(guc);
@@ -4309,6 +4340,7 @@ static uint64_t g15AdsWrap(void *guc) {
   auto ads=buf ? *reinterpret_cast<uint8_t **>(buf+0x38) : nullptr;
   auto accel=*reinterpret_cast<uint8_t **>(static_cast<uint8_t *>(guc)+0x38);
   auto mmio=accel ? *reinterpret_cast<volatile uint8_t **>(accel+0x1240) : nullptr;
+  g15HangMmio=mmio;
   uint32_t vd=1,ve=1;
   if(mmio){const uint32_t fuse=*reinterpret_cast<volatile uint32_t *>(mmio+0x9140);rec[0]=fuse;
    // 0x9140 = GEN11_GT_VEBOX_VDBOX_DISABLE (bits = desligado); ADL-S tem VCS0/VCS2 e VECS0 (i915 adl_s_info).
@@ -4351,6 +4383,11 @@ __attribute__((noinline)) static void g15Sched4Diag(KernelPatcher &patcher,size_
   KernelPatcher::RouteRequest ads("__ZN13IGHardwareGuC26setupAdditionalDataStructsEv",g15AdsWrap,g15AdsOrg);
   const bool ok=patcher.routeMultiple(index,&ads,1,address,size);patcher.clearError();
   IORegistryEntry::getRegistryRoot()->setProperty("G15GucAdsRouted",ok);
+ }
+ {
+  KernelPatcher::RouteRequest et("__ZN19IGAccelEventMachine12eventTimeoutEi",g15EvtTimeoutWrap,g15EvtTimeoutOrg);
+  const bool ok=patcher.routeMultiple(index,&et,1,address,size);patcher.clearError();
+  IORegistryEntry::getRegistryRoot()->setProperty("G15GucHangRouted",ok);
  }
  if(checkKernelArgument("-wex-g15-noccs")) {
   static const uint8_t f[]="EnableMultiContext",r[]="EnableMultiContexX";
