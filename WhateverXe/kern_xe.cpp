@@ -4201,7 +4201,7 @@ static const char *g15TrNames[] {
  "__ZN21IGHardwareGuCCTBuffer11withOptionsEP22IOGraphicsAccelerator2","__ZN13IGHardwareGuC14initInterruptsEv",
  "__ZN13IGHardwareGuC13loadGuCBinaryEv","__ZN13IGHardwareGuC31registerCommandTransportBuffersEv",
  "__ZN13IGHardwareGuC15createUkContextEy25UK_GEN11_CONTEXT_PRIORITY","__ZN13IGHardwareGuC16setupContextPoolEi",
- "__ZN13IGHardwareGuC15setupLogBuffersEjiii","__ZN13IGHardwareGuC26setupAdditionalDataStructsEv",
+ "__ZN13IGHardwareGuC15setupLogBuffersEjiii", // setupAdditionalDataStructs: rota propria (g15AdsWrap, v13)
  "__ZN17IGInterruptBridge6enableEv","__ZN16IntelAccelerator25populateResetRegisterListEv",
  "__ZN18IGGarbageCollector6enableEv",
  // 17..: framebuffer (v8)
@@ -4224,7 +4224,7 @@ static const char *g15TrNames[] {
  "__ZN31AppleIntelFramebufferController16enableControllerEP21AppleIntelFramebuffer",
  "__ZN31AppleIntelFramebufferController20AGDCEnableControllerEP28AGDCVendorControllerEnable_t",
  "__ZN21AppleIntelFramebuffer5startEP9IOService"};
-static constexpr size_t g15TrAccelCount=17;
+static constexpr size_t g15TrAccelCount=16;
 static constexpr size_t g15TrCount=sizeof(g15TrNames)/sizeof(g15TrNames[0]);
 static mach_vm_address_t g15TrOrg[g15TrCount] {};
 static uint32_t g15TrSeen[g15TrCount] {};
@@ -4295,6 +4295,34 @@ __attribute__((noinline)) static const char *g15Guc35Swap(KernelPatcher &patcher
 #endif
 }
 
+// G15 (28/11, v13): IGHardwareGuC::setupAdditionalDataStructs monta o ADS do GuC com gt_system_info em ADS+0x80
+// (layout do i915 5.6/GuC 33-35: slice, rcs, reserved, bcs, vdbox_enable_mask, vdbox_sfc_support_mask, vebox_enable_mask)
+// e grava 0 nas mascaras de video: o GuC acha que nao ha VCS/VECS e nunca escalona video (gpu_stamp=0 no stampIdx 3).
+// Aqui, depois do original, grava as mascaras dos fusiveis (0x9140 VDBox/VEBox; A78B: 0x10001 -> VCS0, VECS0).
+// O buffer do ADS esta em this+0x9E8; IGSharedMappedBuffer::getVirtualAddress = load em +0x38. -wex-g15-ads-off desliga.
+static mach_vm_address_t g15AdsOrg {};
+static uint64_t g15AdsWrap(void *guc) {
+ const uint64_t r=reinterpret_cast<uint64_t(*)(void *)>(g15AdsOrg)(guc);
+ uint32_t rec[6] {0xFFFFFFFF,0,0,0,0,0};
+ if(guc && !checkKernelArgument("-wex-g15-ads-off")) {
+  auto buf=*reinterpret_cast<uint8_t **>(static_cast<uint8_t *>(guc)+0x9E8);
+  auto ads=buf ? *reinterpret_cast<uint8_t **>(buf+0x38) : nullptr;
+  auto accel=*reinterpret_cast<uint8_t **>(static_cast<uint8_t *>(guc)+0x38);
+  auto mmio=accel ? *reinterpret_cast<volatile uint8_t **>(accel+0x1240) : nullptr;
+  uint32_t vd=1,ve=1;
+  if(mmio){const uint32_t fuse=*reinterpret_cast<volatile uint32_t *>(mmio+0x9140);rec[0]=fuse;
+   if(fuse && fuse!=~0U){vd=fuse&0xFF;ve=(fuse>>16)&0xF;}}
+  if(ads) {
+   auto si=reinterpret_cast<uint32_t *>(ads+0x80);
+   rec[1]=si[4];rec[2]=si[6];
+   si[4]=vd; si[5]=vd; si[6]=ve;
+   rec[3]=si[4];rec[4]=si[5];rec[5]=si[6];
+  }
+ }
+ IORegistryEntry::getRegistryRoot()->setProperty("G15GucAds",rec,sizeof(rec));
+ return r;
+}
+
 __attribute__((noinline)) static void g15Sched4Diag(KernelPatcher &patcher,size_t index,mach_vm_address_t address,size_t size) {
  if(!checkKernelArgument("-wex-g15-sched4") || checkKernelArgument("-disablegfxfirmware"))return;
  const char *state="SymbolMismatch";
@@ -4318,6 +4346,11 @@ __attribute__((noinline)) static void g15Sched4Diag(KernelPatcher &patcher,size_
  SYSLOG("igfx","G15 GuC 35.2.0: %s",g35);
  // G15 (28/11, v12): o -wex-g15-noccs so era aplicado em installTGLCSB12 (bloco do host). No modo GuC o CCS ficava
  // ligado (EnableMultiContext=1) e o RCS+CCS travavam juntos (v11, 02:55). Mesmo patch da chave aqui.
+ {
+  KernelPatcher::RouteRequest ads("__ZN13IGHardwareGuC26setupAdditionalDataStructsEv",g15AdsWrap,g15AdsOrg);
+  const bool ok=patcher.routeMultiple(index,&ads,1,address,size);patcher.clearError();
+  IORegistryEntry::getRegistryRoot()->setProperty("G15GucAdsRouted",ok);
+ }
  if(checkKernelArgument("-wex-g15-noccs")) {
   static const uint8_t f[]="EnableMultiContext",r[]="EnableMultiContexX";
   auto site=reinterpret_cast<uint8_t *>(address+0x94AC6);
@@ -15896,7 +15929,7 @@ bool XE::wrapTGLAcceleratorStart(IOService *that, IOService *provider) {
 	// derruba o sistema depois do login. No teste, tirar o video por hardware (AppleGVA nao acha o acelerador).
 	// -wex-g15-sched4-video mantem.
 	if (checkKernelArgument("-wex-g15-sched4") && !checkKernelArgument("-disablegfxfirmware") &&
-	    !checkKernelArgument("-wex-g15-sched4-video")) {
+	    checkKernelArgument("-wex-g15-sched4-novideo")) {
 		static const char *gva[] {"IOGVABGRAEnc","IOGVACodec","IOGVAHEVCDecode","IOGVAHEVCDecodeCapabilities",
 			"IOGVAHEVCEncodeCapabilities","IOGVAScaler","IOGVAXDecode","IOVARendererID"};
 		for (auto k:gva) that->removeProperty(k);
