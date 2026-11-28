@@ -4258,6 +4258,43 @@ __attribute__((noinline)) static void g15Sched4Trace(KernelPatcher &patcher,size
  SYSLOG("igfx","G15 rastro %s: %u de %u etapas instaladas",fb?"FB":"acelerador",ok,static_cast<unsigned>(to-from));
 }
 
+// G15 (28/11, v9): troca do GuC v33.0.3 (pre-producao, recusado: GUC_STATUS ukernel 0x03 PREPROD_BUILD_MISMATCH com
+// RSA aceito) pelo tgl_guc_35.2.0.bin do linux-firmware (1a versao de producao para TGL; i915 2d9c19044122: "GuC 35.2
+// for Gen12 is interface-compatible with 33.0"). O binario NAO vai para o repositorio: a build local gera
+// g15_guc35_fw.h (xxd -i) a partir de downloads/guc-35 do projeto. O carregador da Apple usa 0x66200 fixo (cabecalho +
+// codigo; RSA logo depois); para o 35.2.0 sao 0x65EC0. Desligar: -wex-g15-guc35-off.
+#if __has_include("g15_guc35_fw.h")
+#include "g15_guc35_fw.h"
+#define G15_HAVE_GUC35 1
+#endif
+__attribute__((noinline)) static const char *g15Guc35Swap(KernelPatcher &patcher,mach_vm_address_t address,size_t size) {
+#ifndef G15_HAVE_GUC35
+ (void)patcher;(void)address;(void)size;return "NotBuiltIn";
+#else
+ if(checkKernelArgument("-wex-g15-guc35-off"))return "Off";
+ const uint8_t *fw=tgl_guc_35_2_0_bin; const size_t len=tgl_guc_35_2_0_bin_len;
+ if(len!=0x65FC0 || fw[0]!=6 || *reinterpret_cast<const uint32_t *>(fw+0x40)!=0x00230200)return "BadEmbedded";
+ if(size<0xE0400+0x66300)return "Size";
+ auto dst=reinterpret_cast<uint8_t *>(address+0xE0400);
+ if(dst[0]!=6 || *reinterpret_cast<const uint32_t *>(dst+0x40)!=0x00210003)return "NotV33";
+ static const uint8_t s1[5] {0xba,0x00,0x62,0x06,0x00}, r1[5] {0xba,0xc0,0x5e,0x06,0x00};
+ static const uint8_t s2[8] {0x42,0x8b,0xbc,0x3e,0x00,0x62,0x06,0x00}, r2[8] {0x42,0x8b,0xbc,0x3e,0xc0,0x5e,0x06,0x00};
+ static const uint8_t s3[10] {0xc7,0x80,0x10,0xc3,0x00,0x00,0x00,0x62,0x06,0x00}, r3[10] {0xc7,0x80,0x10,0xc3,0x00,0x00,0xc0,0x5e,0x06,0x00};
+ struct {mach_vm_address_t at;const uint8_t *f,*r;size_t n;} sites[] {{0x2015D,s1,r1,5},{0x20245,s2,r2,8},{0x20261,s3,r3,10}};
+ for(auto &x:sites)if(memcmp(reinterpret_cast<void *>(address+x.at),x.f,x.n))return "SitesMismatch";
+ if(MachInfo::setKernelWriting(true,KernelPatcher::kernelWriteLock)!=KERN_SUCCESS)return "NoWrite";
+ memcpy(dst,fw,len); memset(dst+len,0,0x66300-len);
+ MachInfo::setKernelWriting(false,KernelPatcher::kernelWriteLock);
+ if(*reinterpret_cast<const uint32_t *>(dst+0x40)!=0x00230200)return "CopyFailed";
+ for(auto &x:sites) {
+  KernelPatcher::LookupPatch patch {&kextIntelTGL,x.f,x.r,x.n,1};
+  patcher.applyLookupPatch(&patch,reinterpret_cast<uint8_t *>(address+x.at),x.n+1);patcher.clearError();
+  if(memcmp(reinterpret_cast<void *>(address+x.at),x.r,x.n))return "PatchFailed";
+ }
+ return "Swapped35";
+#endif
+}
+
 __attribute__((noinline)) static void g15Sched4Diag(KernelPatcher &patcher,size_t index,mach_vm_address_t address,size_t size) {
  if(!checkKernelArgument("-wex-g15-sched4") || checkKernelArgument("-disablegfxfirmware"))return;
  const char *state="SymbolMismatch";
@@ -4276,6 +4313,9 @@ __attribute__((noinline)) static void g15Sched4Diag(KernelPatcher &patcher,size_
  }
  IORegistryEntry::getRegistryRoot()->setProperty("G15Sched4Diag",state);
  SYSLOG("igfx","G15 sched4 diag v2: %s",state);
+ const char *g35=g15Guc35Swap(patcher,address,size);
+ IORegistryEntry::getRegistryRoot()->setProperty("G15Guc35",g35);
+ SYSLOG("igfx","G15 GuC 35.2.0: %s",g35);
  g15Sched4Trace(patcher,index,address,size);
 }
 
