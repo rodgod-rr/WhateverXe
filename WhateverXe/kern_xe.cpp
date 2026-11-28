@@ -15567,17 +15567,24 @@ bool XE::wrapTGLFramebufferStart(IOService *that, IOService *provider) {
 
  if(!adlsPrepareBoot(provider))return false;
 
+ // G15 (28/11, sched4): sem -disablegfxfirmware o framebuffer le GFMPPFM (Info.plist = 2) e liga a gerencia de
+ // energia pelo GuC (accelWillLoadGuC/doPMWork espera fGucOnline). No teste, deixar 0 como com a flag, com ou sem
+ // acelerador (-wex-noaccel separa o display do GuC).
+ if (checkKernelArgument("-wex-g15-sched4") && !checkKernelArgument("-disablegfxfirmware")) {
+  auto old=OSDynamicCast(OSDictionary,that->getProperty("FeatureControl"));
+  auto features=old ? OSDictionary::withDictionary(old) : OSDictionary::withCapacity(1);
+  auto zero=OSNumber::withNumber(0ULL,32);
+  const bool ok=features && zero && features->setObject("GFMPPFM",zero) && that->setProperty("FeatureControl",features);
+  OSSafeReleaseNULL(zero);OSSafeReleaseNULL(features);
+  IORegistryEntry::getRegistryRoot()->setProperty("G15Sched4FBGFMPPFM",ok);
+  SYSLOG("igfx","G15 sched4: FB GFMPPFM=0 %s, acelerador %s",ok?"ok":"FALHOU",callbackXE->tglAcceleratorRequested?"pedido":"desligado");
+ }
  // r88: use the native provider-workloop mode so IRQ registration does not
  // depend on a WindowServer framebuffer open after accelerator startup.
  if (callbackXE->tglAcceleratorRequested && g15DisplayFwGate()) {
   auto old=OSDynamicCast(OSDictionary,that->getProperty("FeatureControl"));
   auto features=old ? OSDictionary::withDictionary(old) : OSDictionary::withCapacity(1);
   auto mode=OSNumber::withNumber(0ULL,32);
-  // G15 (28/11, sched4): sem -disablegfxfirmware o framebuffer le GFMPPFM (Info.plist = 2) e liga a gerencia de
-  // energia pelo GuC (accelWillLoadGuC/doPMWork espera fGucOnline). No teste, deixar 0 como com a flag.
-  if (features && checkKernelArgument("-wex-g15-sched4") && !checkKernelArgument("-disablegfxfirmware"))
-   if (auto zero=OSNumber::withNumber(0ULL,32)) {features->setObject("GFMPPFM",zero);zero->release();
-    IORegistryEntry::getRegistryRoot()->setProperty("G15Sched4FBGFMPPFM",0ULL,32);}
   const bool ok=provider && provider->getWorkLoop() && features && mode &&
    features->setObject("ThreadingMode",mode) && that->setProperty("FeatureControl",features);
   OSSafeReleaseNULL(mode);OSSafeReleaseNULL(features);
