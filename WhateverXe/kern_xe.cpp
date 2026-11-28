@@ -4311,7 +4311,8 @@ static uint64_t g15AdsWrap(void *guc) {
   auto mmio=accel ? *reinterpret_cast<volatile uint8_t **>(accel+0x1240) : nullptr;
   uint32_t vd=1,ve=1;
   if(mmio){const uint32_t fuse=*reinterpret_cast<volatile uint32_t *>(mmio+0x9140);rec[0]=fuse;
-   if(fuse && fuse!=~0U){vd=fuse&0xFF;ve=(fuse>>16)&0xF;}}
+   // 0x9140 = GEN11_GT_VEBOX_VDBOX_DISABLE (bits = desligado); ADL-S tem VCS0/VCS2 e VECS0 (i915 adl_s_info).
+   if(fuse!=~0U){vd=(~fuse&0xFF)&0x05;ve=(~(fuse>>16)&0xF)&0x01;if(!vd)vd=1;if(!ve)ve=1;}}
   if(ads) {
    auto si=reinterpret_cast<uint32_t *>(ads+0x80);
    rec[1]=si[4];rec[2]=si[6];
