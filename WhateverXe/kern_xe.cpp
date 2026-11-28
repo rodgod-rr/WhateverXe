@@ -4203,7 +4203,28 @@ static const char *g15TrNames[] {
  "__ZN13IGHardwareGuC15createUkContextEy25UK_GEN11_CONTEXT_PRIORITY","__ZN13IGHardwareGuC16setupContextPoolEi",
  "__ZN13IGHardwareGuC15setupLogBuffersEjiii","__ZN13IGHardwareGuC26setupAdditionalDataStructsEv",
  "__ZN17IGInterruptBridge6enableEv","__ZN16IntelAccelerator25populateResetRegisterListEv",
- "__ZN18IGGarbageCollector6enableEv"};
+ "__ZN18IGGarbageCollector6enableEv",
+ // 17..: framebuffer (v8)
+ "__ZN31AppleIntelFramebufferController20initInterruptServiceEv","__ZN31AppleIntelFramebufferController17registerWithAICPMEPv",
+ "__ZN31AppleIntelFramebufferController17getFeatureControlEv","__ZN31AppleIntelFramebufferController13getPMTControlEv",
+ "__ZN31AppleIntelFramebufferController13getFBCControlEv","__ZN31AppleIntelFramebufferController20getUnifiedMemorySizeEv",
+ "__ZN31AppleIntelFramebufferController26readEDIDOverridePropertiesEP9IOService",
+ "__ZN31AppleIntelFramebufferController16setupBootDisplayEv","__ZN31AppleIntelFramebufferController18hwInitializeCStateEv",
+ "__ZN31AppleIntelFramebufferController13getRCxControlEv","__ZN31AppleIntelFramebufferController13getCPGControlEv",
+ "__ZN31AppleIntelFramebufferController19getPMCounterControlEv","__ZN31AppleIntelFramebufferController15initPMRegistersEv",
+ "__ZN31AppleIntelFramebufferController20hwGetMemoryLayoutEFIEP21AppleIntelFramebuffer",
+ "__ZN31AppleIntelFramebufferController15createMEIDriverEv","__ZN31AppleIntelFramebufferController23initPlatformWorkaroundsEv",
+ "__ZN31AppleIntelFramebufferController35createAppleGraphicsDeviceControlnubEv",
+ "__ZN31AppleIntelFramebufferController16_createReportersEv","__ZN31AppleIntelFramebufferController17addPMNotificationEv",
+ "__ZN31AppleIntelFramebufferController24createMEClientControllerEv",
+ "__ZN31AppleIntelFramebufferController16accelWillLoadGuCEyPv","__ZN31AppleIntelFramebufferController15accelDidLoadGuCEv",
+ "__ZN31AppleIntelFramebufferController20accelFailedToLoadGuCEv",
+ "__ZN31AppleIntelFramebufferController15deferredPMEventEP8OSObjectP22IOInterruptEventSourcei",
+ "__ZN31AppleIntelFramebufferController8doPMWorkEjPvS0_S0_",
+ "__ZN31AppleIntelFramebufferController16enableControllerEP21AppleIntelFramebuffer",
+ "__ZN31AppleIntelFramebufferController20AGDCEnableControllerEP28AGDCVendorControllerEnable_t",
+ "__ZN21AppleIntelFramebuffer5startEP9IOService"};
+static constexpr size_t g15TrAccelCount=17;
 static constexpr size_t g15TrCount=sizeof(g15TrNames)/sizeof(g15TrNames[0]);
 static mach_vm_address_t g15TrOrg[g15TrCount] {};
 static uint32_t g15TrSeen[g15TrCount] {};
@@ -4223,17 +4244,18 @@ template <size_t... I> static void g15TrFill(mach_vm_address_t *w,g15TrSeq_<I...
  const mach_vm_address_t v[] {reinterpret_cast<mach_vm_address_t>(g15TrWrap<I>)...};
  for(size_t i=0;i<sizeof...(I);++i)w[i]=v[i];
 }
-__attribute__((noinline)) static void g15Sched4Trace(KernelPatcher &patcher,size_t index,mach_vm_address_t address,size_t size) {
+__attribute__((noinline)) static void g15Sched4Trace(KernelPatcher &patcher,size_t index,mach_vm_address_t address,size_t size,bool fb=false) {
  mach_vm_address_t wraps[g15TrCount] {};
  g15TrFill(wraps,typename g15TrMake<g15TrCount>::type{});
  uint32_t ok=0;
- for(size_t i=0;i<g15TrCount;++i) {
+ const size_t from=fb?g15TrAccelCount:0, to=fb?g15TrCount:g15TrAccelCount;
+ for(size_t i=from;i<to;++i) {
   KernelPatcher::RouteRequest req(g15TrNames[i],wraps[i],g15TrOrg[i]);
   if(patcher.routeMultiple(index,&req,1,address,size))++ok;
   patcher.clearError();
  }
- IORegistryEntry::getRegistryRoot()->setProperty("G15Sched4Trace",ok,32);
- SYSLOG("igfx","G15 rastro: %u de %u etapas instaladas",ok,static_cast<unsigned>(g15TrCount));
+ IORegistryEntry::getRegistryRoot()->setProperty(fb?"G15Sched4TraceFB":"G15Sched4Trace",ok,32);
+ SYSLOG("igfx","G15 rastro %s: %u de %u etapas instaladas",fb?"FB":"acelerador",ok,static_cast<unsigned>(to-from));
 }
 
 __attribute__((noinline)) static void g15Sched4Diag(KernelPatcher &patcher,size_t index,mach_vm_address_t address,size_t size) {
@@ -14686,6 +14708,8 @@ bool XE::processKextFull(KernelPatcher &patcher, size_t index, mach_vm_address_t
      adlsDC6On=patcher.solveSymbol<mach_vm_address_t>(index,"__ZN31AppleIntelFramebufferController11enableHWDC6Ev",address,size);
      adlsDC6Off=patcher.solveSymbol<mach_vm_address_t>(index,"__ZN31AppleIntelFramebufferController12disableHWDC6Ev",address,size);
      g15PsrBoot(patcher,index,address,size,orgTGLFastRegisterWrite!=0); // G15 PSR: so com o boot-arg wexg15psr
+     if(checkKernelArgument("-wex-g15-sched4") && !checkKernelArgument("-disablegfxfirmware"))
+      g15Sched4Trace(patcher,index,address,size,true); // G15 sched4 v8: rastro do framebuffer
      g15MuxBoot(patcher,index,address,size); // G15 mux PS8461E: sysctl debug.g15edp_recover (recoverDPLink da Apple)
      g15PcBoot(patcher,index,address,size,orgTGLRegisterWrite); // G15 #131 passo 1: par do doador antes de cada flip
      g15XtBoot(); // G15 #131 (22/11): console regravado no layout X na tomada do painel
