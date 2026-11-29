@@ -4255,7 +4255,11 @@ static const char *g15TrNames[] {
  "__ZN13IGHardwareGuC15setupLogBuffersEjiii", // setupAdditionalDataStructs: rota propria (g15AdsWrap, v13)
  "__ZN17IGInterruptBridge6enableEv","__ZN16IntelAccelerator25populateResetRegisterListEv",
  "__ZN18IGGarbageCollector6enableEv",
- // 17..: framebuffer (v8)
+ // 16..21 (29/11): start do acelerador entre o registerWithFramebufferController e o escalonador (muro do stage 4)
+ "__ZN16IntelAccelerator19populateAccelConfigEP13IOAccelConfig","__ZN16IntelAccelerator13setInEmulatorEv",
+ "__ZN15IGMemoryManager14registerEventsEv","__ZN19IGAccelEventMachine21enableSchedulerEventsEv",
+ "__ZN16IntelAccelerator19initInterruptBridgeEv","__ZN11IGScheduler6createEP16IntelAccelerator",
+ // 22..: framebuffer (v8)
  "__ZN31AppleIntelFramebufferController20initInterruptServiceEv","__ZN31AppleIntelFramebufferController17registerWithAICPMEPv",
  "__ZN31AppleIntelFramebufferController17getFeatureControlEv","__ZN31AppleIntelFramebufferController13getPMTControlEv",
  "__ZN31AppleIntelFramebufferController13getFBCControlEv","__ZN31AppleIntelFramebufferController20getUnifiedMemorySizeEv",
@@ -4275,7 +4279,7 @@ static const char *g15TrNames[] {
  "__ZN31AppleIntelFramebufferController16enableControllerEP21AppleIntelFramebuffer",
  "__ZN31AppleIntelFramebufferController20AGDCEnableControllerEP28AGDCVendorControllerEnable_t",
  "__ZN21AppleIntelFramebuffer5startEP9IOService"};
-static constexpr size_t g15TrAccelCount=16;
+static constexpr size_t g15TrAccelCount=22;
 static constexpr size_t g15TrCount=sizeof(g15TrNames)/sizeof(g15TrNames[0]);
 static mach_vm_address_t g15TrOrg[g15TrCount] {};
 static uint32_t g15TrSeen[g15TrCount] {};
@@ -4676,7 +4680,8 @@ __attribute__((noinline)) static void g15Sched4Diag(KernelPatcher &patcher,size_
   SYSLOG("igfx","G15 sched4 noccs: %s",ok?"ok":"FALHOU");
  }
  // v2 (29/11): no modo 70 o rastro do acelerador fica de fora (16 trampolins; o Lilu ficou sem memoria executavel)
- if(!g15Guc70On)g15Sched4Trace(patcher,index,address,size);
+ // 29/11: no modo 70 volta o rastro do acelerador (com as etapas do start) e sai o do FB (abaixo), pelos trampolins
+ g15Sched4Trace(patcher,index,address,size);
 }
 
 __attribute__((noinline)) static void g15PsrBoot(KernelPatcher &patcher,size_t index,mach_vm_address_t address,size_t size,bool fastWrRouted) {
@@ -15112,7 +15117,8 @@ bool XE::processKextFull(KernelPatcher &patcher, size_t index, mach_vm_address_t
      // v2-v4 de 28/11; com ele (v8+) passava quase sempre (o atraso das linhas na tela evita uma corrida FB x acelerador).
      // Fica ligado; -wex-g15-sched4-notrace tira (as 29 rotas pesam na memoria de trampolins do Lilu).
      if(checkKernelArgument("-wex-g15-sched4") && !checkKernelArgument("-disablegfxfirmware") &&
-        !checkKernelArgument("-wex-g15-sched4-notrace"))
+        !checkKernelArgument("-wex-g15-sched4-notrace") && (!checkKernelArgument("-wex-g15-guc70") ||
+        checkKernelArgument("-wex-g15-sched4-trace")))
       g15Sched4Trace(patcher,index,address,size,true); // G15 sched4 v8: rastro do framebuffer
      g15MuxBoot(patcher,index,address,size); // G15 mux PS8461E: sysctl debug.g15edp_recover (recoverDPLink da Apple)
      g15PcBoot(patcher,index,address,size,orgTGLRegisterWrite); // G15 #131 passo 1: par do doador antes de cada flip
@@ -16616,13 +16622,13 @@ static uint32_t g15StageMax {};
 static thread_call_t g15Stage4Call {};
 static void g15Stage4Fire(thread_call_param_t,thread_call_param_t) {
  if(__atomic_load_n(&g15StageMax,__ATOMIC_RELAXED)>=5)return;
- panic("G15 sched4: start do acelerador parado 30 s depois do stage 4 (registerWithFramebufferController) -> travamento "
+ panic("G15 sched4: start do acelerador parado 12 s depois do stage 4 (registerWithFramebufferController) -> travamento "
   "mutuo FB x acelerador, nao trava dura");
 }
 static void g15Stage4WatchArm() {
  if(g15Stage4Call || checkKernelArgument("-wex-g15-stage4-nowatch"))return;
  g15Stage4Call=thread_call_allocate(g15Stage4Fire,nullptr);
- if(g15Stage4Call){uint64_t dl;clock_interval_to_deadline(30,kSecondScale,&dl);thread_call_enter_delayed(g15Stage4Call,dl);}
+ if(g15Stage4Call){uint64_t dl;clock_interval_to_deadline(12,kSecondScale,&dl);thread_call_enter_delayed(g15Stage4Call,dl);}
 }
 
 // Separate bounded startup history: no private-object reads or additional MMIO.
