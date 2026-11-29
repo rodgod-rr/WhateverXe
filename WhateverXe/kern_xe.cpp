@@ -4372,7 +4372,7 @@ __attribute__((noreturn,noinline)) static void g15E4Panic(const char *what,uint3
 // com o GuC parado, 26 reparos leves, 27 0xC340, 28 0xC050, 29 MODE_IDLE que nao veio (mascara), 30 crash/excecao do GuC,
 // 31 GDRST que nao limpou | v3: 32 chutes pedidos, 33 contextos desligados/religados no chute, 34 semaforos pulados no
 // chute, 35 chutados fora de semaforo, 36 stamps orfaos concluidos, 37 tipo do ultimo timeout (IGHwCsType), 38 contextos
-// morrendo (sem anel/LRC/tarefa) pulados
+// morrendo (sem anel/LRC/tarefa) pulados, 39 v6: contextos desregistrados na entrada do free (antes de soltar o anel)
 static uint32_t g15E7[40] {};
 static volatile uint32_t g15E7KickCls {};
 static const uint8_t *g15E7Lut {}, *g15E7LutSci {};
@@ -4972,6 +4972,44 @@ static const char *g15E3Entry(KernelPatcher &patcher,mach_vm_address_t address,s
  patcher.applyLookupPatch(&patch,site,13);patcher.clearError();
  return memcmp(site,rep,12)?"PatchFailed":"Ready";
 }
+// Etapa 7 v6: liberacao na ordem do i915 (guc_lrc_desc_unpin: desliga e desregistra no GuC e espera o DEREGISTER_DONE
+// antes de soltar a memoria do contexto). O IGHardwareContext::free (16.0.0, 0x7c5d8) solta o anel (hc+0xb0) e o canal
+// (hc+0xb8) ANTES do cleanupSharedPrivateData (vtable+0x138, nosso g15E4Free): com kill -9 o GuC podia rodar um contexto
+// com o anel ja solto (CAT errors em rajada no R1, contextos "morrendo"). Patch no lugar em free+0x4a (0x7c622, 12 bytes:
+// mov rdi,[rbx+0xb0]; test rdi,rdi; je +6) -> movabs rax,thunk; call rax. O thunk chama g15E7PreFree(hc = rbx), refaz o
+// mov/test e, com o anel nulo, pula o release (retorno +6, como o je). -wex-g15-guc70-nopre desliga.
+static uint32_t g15E7PreN {}, g15E7PreHit {};
+extern "C" __attribute__((used)) void g15E7PreFree(const uint8_t *hc) {
+ ++g15E7PreN;
+ if(!g15E4Lock || !hc)return;
+ IOLockLock(g15E4Lock);
+ if(auto e=g15E4Find(reinterpret_cast<uint64_t>(hc))){++g15E7PreHit;g15E4Drop(e);}
+ IOLockUnlock(g15E4Lock);
+ g15E7[39]=g15E7PreHit;
+}
+extern "C" void g15E7FreeThunk();
+__asm__(
+ ".text\n.p2align 4\n_g15E7FreeThunk:\n"
+ " subq $8,%rsp\n"
+ " movq %rbx,%rdi\n"
+ " call _g15E7PreFree\n"
+ " addq $8,%rsp\n"
+ " movq 0xb0(%rbx),%rdi\n"
+ " testq %rdi,%rdi\n"
+ " jnz 1f\n"
+ " addq $6,(%rsp)\n"
+ "1: ret\n");
+static const char *g15E7PatchFree(KernelPatcher &patcher,mach_vm_address_t address,size_t size) {
+ static const uint8_t pro[12] {0x48,0x8b,0xbb,0xb0,0x00,0x00,0x00,0x48,0x85,0xff,0x74,0x06};
+ if(size<0x7c622+12)return "Size";
+ auto site=reinterpret_cast<uint8_t *>(address+0x7c622);
+ if(memcmp(site,pro,12))return "Mismatch";
+ uint8_t rep[12] {0x48,0xb8,0,0,0,0,0,0,0,0,0xff,0xd0};
+ const auto f=reinterpret_cast<uint64_t>(&g15E7FreeThunk); memcpy(rep+2,&f,8);
+ KernelPatcher::LookupPatch patch {&kextIntelTGL,pro,rep,12,1};
+ patcher.applyLookupPatch(&patch,site,13);patcher.clearError();
+ return memcmp(site,rep,12)?"PatchFailed":"Ready";
+}
 static void g15E3Install(KernelPatcher &patcher,mach_vm_address_t address,size_t size) {
  static const uint8_t pCtb[12] {0x55,0x48,0x89,0xe5,0x41,0x56,0x53,0x48,0x83,0xec,0x20,0x49};   // 0x203e6
  static const uint8_t pAct[12] {0x55,0x48,0x89,0xe5,0x48,0x89,0xf8,0x48,0x8b,0xbf,0x10,0x0a};   // 0x21810
@@ -4999,6 +5037,8 @@ static void g15E3Install(KernelPatcher &patcher,mach_vm_address_t address,size_t
    g15E7BeginReset=g15E7EndReset=nullptr;
  }
  if(e4 && !g15E7Call)g15E7Call=thread_call_allocate(g15E7Fire,nullptr);
+ if(e4 && g15E4Lock && !checkKernelArgument("-wex-g15-guc70-nopre"))
+  IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70E7Pre",g15E7PatchFree(patcher,address,size));
  const bool e4ok=!e4 || (g15E4Lock && g15Ct70RxLock && g15E4InvTlb==reinterpret_cast<void (*)(void *)>(address+0x20b0a));
  const char *st[5] {
   g15E3Entry(patcher,address,size,0x203e6,pCtb,reinterpret_cast<const void *>(g15E3RegCtb)),
