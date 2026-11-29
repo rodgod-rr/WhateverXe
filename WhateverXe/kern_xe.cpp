@@ -4309,6 +4309,178 @@ static void g15Guc70CtbTest(char *out,size_t n) {
   good?"OK":"FALHOU",g,fw,rs[0],rs[1],rs[2],rs[3],rs[4],rs[5],rs[6],us[0],us[1],us[2],us[3],us[4],us[5],us[6],
   hd[0],hd[1],hd[2],gd[0],gd[1],gd[2],gm[0],gm[1],gm[2],gm[3],gm[4],gm[5],gm[6],gm[7],t2,dw1a,dw1b,sgE,sgM);
 }
+// Etapa 3 do GuC 70 (docs/GUC70-PLANO.md): CTB 70 permanente + registro de contexto. O boot segue depois do READY com o
+// caminho 33 da Apple neutralizado por patch no lugar (entrada da funcao -> movabs rax,fn; jmp rax; sem trampolim):
+// registerCommandTransportBuffers sobe o NOSSO CTB 70; hostToGuCAction/mmioHostToGuCAction viram stubs (so anotam a
+// acao 33 e devolvem sucesso; nada da Apple chega ao GuC 70); submitWorkItem (1o envio de um LRC real) registra o LRC
+// no GuC 70 (REGISTER_CONTEXT + UPDATE_CONTEXT_POLICIES), desregistra (DEREGISTER_CONTEXT + G2H DEREGISTER_CONTEXT_DONE)
+// e panica com tudo. Na Apple o Attach/DetachContextDescToGucContext e codigo morto: o LRC vai em cada work item, entao
+// no GuC 70 o registro e preguicoso no 1o envio (como o i915). -wex-g15-guc70-e2 volta ao panic da etapa 2.
+static bool g15Guc70E3 {};
+static uint32_t g15Ct70Tail {}, g15Ct70Head {}, g15Ct70Fence {0x100};
+static uint32_t g15Ct70Up_[10] {};             // ok, fwack, selfcfg x6, ctl, us total
+static uint32_t g15Ct70Ev[8][3] {}, g15Ct70EvN {};   // eventos G2H vistos (hxg0, dw1, dw2)
+static uint32_t g15E3Act[12][2] {}, g15E3ActN {};      // acoes 33 da Apple engolidas pelo stub
+static uint32_t g15E3Seen[4] {};                       // regctb, acoes, submits, -
+static uint32_t g15GucMmioSend(const uint32_t *q,uint32_t len,uint32_t &us) {
+ auto m=g15HangMmio; uint32_t h=0; us=0;
+ auto r=[&](uint32_t a){return *reinterpret_cast<volatile uint32_t *>(m+a);};
+ auto w=[&](uint32_t a,uint32_t v){*reinterpret_cast<volatile uint32_t *>(m+a)=v;};
+ for(int tries=0;tries<4;++tries) {
+  for(uint32_t i=0;i<len;++i)w(0x190240+4*i,q[i]);
+  (void)r(0x190240+4*(len-1)); w(0x1901F0,1);
+  for(;us<200000;us+=5){h=r(0x190240);if((h>>31) && ((h>>28)&7)!=3)break;IODelay(5);}
+  if(!(h>>31) || ((h>>28)&7)!=5)return h;   // 5 = NO_RESPONSE_RETRY: reenvia
+ }
+ return h;
+}
+// Sobe o CTB 70 (mesma sequencia da etapa 2): SELF_CFG G2H/H2G por MMIO e CONTROL_CTB enable. Zera os descritores.
+static bool g15Ct70Up() {
+ auto m=g15HangMmio; auto c=g15Guc70CtbVa; auto &u=g15Ct70Up_;
+ if(!m || !c)return false;
+ auto r=[&](uint32_t a){return *reinterpret_cast<volatile uint32_t *>(m+a);};
+ *reinterpret_cast<volatile uint32_t *>(m+0xA188)=0x00010001;   // forcewake GT (fica preso: boot de teste)
+ uint32_t fw=0; for(int i=0;i<1000 && !((fw=r(0x130044))&1);++i)IODelay(10);
+ u[1]=fw;
+ for(int i=0;i<0x6000/4;++i)c[i]=0;
+ for(int i=0;i<0x6000/4;i+=16)g15Clf(c+i);
+ __asm__ volatile("mfence":::"memory");
+ g15Ct70Tail=g15Ct70Head=0;
+ const uint32_t g=g15Guc70CtbG, dH=g, dG=g+0x800, bH=g+0x1000, bG=g+0x2000;
+ struct {uint16_t key,len;uint32_t v;} cfg[] {{0x0906,2,dG},{0x0905,2,bG},{0x0907,1,0x4000},{0x0903,2,dH},{0x0902,2,bH},{0x0904,1,0x1000}};
+ bool ok=true; uint32_t tot=0,us=0;
+ for(int i=0;i<6 && ok;++i) {
+  const uint32_t q[4] {0x0508,(static_cast<uint32_t>(cfg[i].key)<<16)|cfg[i].len,cfg[i].v,0};
+  u[2+i]=g15GucMmioSend(q,4,us); tot+=us; ok=u[2+i]==0xF0000001U;
+ }
+ if(ok){const uint32_t q[2] {0x4509,1};u[8]=g15GucMmioSend(q,2,us);tot+=us;ok=u[8]==0xF0000000U;}
+ u[9]=tot; u[0]=ok;
+ IORegistryEntry::getRegistryRoot()->setProperty("G15Ct70Up",u,sizeof(g15Ct70Up_));
+ return ok;
+}
+// Le o G2H (descritor +0x800: head, tail, status; buffer +0x2000, 4096 dw). Mensagem = cabecalho CT (fence 31:16,
+// num_dwords 7:0) + HXG. Resposta com o fence pedido vai para resp (ate 4 dw); eventos (tipo 1) vao para g15Ct70Ev.
+static bool g15Ct70Recv(uint32_t fence,uint32_t *resp,uint32_t &rn) {
+ auto c=g15Guc70CtbVa; volatile uint32_t *d=c+0x800/4, *b=c+0x2000/4; constexpr uint32_t SZ=0x4000/4;
+ g15Clf(d); __asm__ volatile("mfence":::"memory");
+ const uint32_t t=d[1]; bool got=false;
+ if(t==g15Ct70Head || t>=SZ)return false;
+ for(uint32_t i=0;i<SZ;i+=16)g15Clf(b+i);
+ __asm__ volatile("mfence":::"memory");
+ uint32_t h=g15Ct70Head;
+ while(h!=t) {
+  const uint32_t hdr=b[h], n=hdr&0xFF; uint32_t msg[8] {};
+  for(uint32_t i=0;i<n && i<8;++i)msg[i]=b[(h+1+i)%SZ];
+  if(((msg[0]>>28)&7)==1){const uint32_t k=g15Ct70EvN++;if(k<8){g15Ct70Ev[k][0]=msg[0];g15Ct70Ev[k][1]=msg[1];g15Ct70Ev[k][2]=msg[2];}}
+  else if((hdr>>16)==fence && resp){rn=n;for(uint32_t i=0;i<4;++i)resp[i]=msg[i];got=true;}
+  h=(h+1+n)%SZ;
+ }
+ g15Ct70Head=h; d[0]=h; g15Clf(d); __asm__ volatile("mfence":::"memory");
+ return got;
+}
+// Envia um REQUEST HXG pelo H2G (descritor +0: head do GuC, tail nosso, status; buffer +0x1000, 1024 dw) com creditos
+// (espaco = head - tail - 1) e espera a resposta com o mesmo fence. a[0] = acao|data0<<16, a[1..] = payload.
+// Devolve o dw0 HXG da resposta (0xF... = sucesso, 0xE... = falha) ou 1 sem espaco, 2 timeout.
+static uint32_t g15Ct70Send(const uint32_t *a,uint32_t n,uint32_t *resp,uint32_t &us) {
+ auto c=g15Guc70CtbVa; volatile uint32_t *d=c, *b=c+0x1000/4; constexpr uint32_t SZ=0x1000/4;
+ g15Clf(d); __asm__ volatile("mfence":::"memory");
+ const uint32_t head=d[0], t0=g15Ct70Tail;
+ if(((head+SZ-t0-1)%SZ)<n+1)return 1;
+ const uint32_t fence=(++g15Ct70Fence)&0xFFFF;
+ b[t0]=(fence<<16)|n;
+ for(uint32_t i=0;i<n;++i)b[(t0+1+i)%SZ]=a[i];   // HXG REQUEST: origem host, tipo 0
+ for(uint32_t i=0;i<SZ;i+=16)g15Clf(b+i);
+ g15Ct70Tail=(t0+1+n)%SZ; d[1]=g15Ct70Tail; g15Clf(d); __asm__ volatile("mfence":::"memory");
+ *reinterpret_cast<volatile uint32_t *>(g15HangMmio+0x1901F0)=1;
+ uint32_t rn=0; us=0;
+ for(;us<1000000;us+=10){if(g15Ct70Recv(fence,resp,rn))return resp[0];IODelay(10);}
+ return 2;
+}
+static uint64_t g15E3RegCtb(void *) {
+ __atomic_add_fetch(&g15E3Seen[0],1,__ATOMIC_RELAXED);
+ if(!g15Ct70Up()) {
+  auto &u=g15Ct70Up_;
+  panic("G15 GuC70 etapa3: CTB 70 nao subiu (fwack %x selfcfg %08x %08x %08x %08x %08x %08x ctl %08x) c000=%08x",
+   u[1],u[2],u[3],u[4],u[5],u[6],u[7],u[8],g15HangMmio?*reinterpret_cast<volatile uint32_t *>(g15HangMmio+0xC000):0);
+ }
+ return 1;   // a Apple guarda o objeto CTB dela, mas todo envio passa pelo stub abaixo
+}
+static uint64_t g15E3Action(void *,const uint32_t *a,uint32_t n,int,uint32_t *resp) {
+ __atomic_add_fetch(&g15E3Seen[1],1,__ATOMIC_RELAXED);
+ const uint32_t k=__atomic_fetch_add(&g15E3ActN,1,__ATOMIC_RELAXED);
+ if(k<12 && a){g15E3Act[k][0]=a[0];g15E3Act[k][1]=n>1?a[1]:0;}
+ if(resp)*resp=0;
+ return 1;
+}
+// 1o submitWorkItem(this, ukId, SGfxContextDescriptor&, IGHwCsType, r8, r9, tail): descritor dw0 = LRCA GGTT | flags
+// (o hwlrca do i915 tambem e o dw baixo do descritor), dw1 bits 31:29 = classe do HW. Classe GuC pela tabela da Apple
+// (getUkEngineClassForHwCsType: RCS 0, CCS 4, BCS 3, VCS 1, ?, VECS 2). Mascara logica 1 (instancia 0 de cada classe).
+__attribute__((noreturn,noinline)) static void g15E3Submit(void *,uint32_t uk,const uint32_t *desc,uint32_t cs,uint32_t r8,uint32_t r9,uint32_t tail) {
+ __atomic_add_fetch(&g15E3Seen[2],1,__ATOMIC_RELAXED);
+ static const uint32_t cls[6] {0,4,3,1,5,2};
+ const uint32_t d0=desc[0], d1=desc[1], gc=(cs&0xFF)<6?cls[cs&0xFF]:5, id=0x10;
+ auto m=g15HangMmio; auto c=g15Guc70CtbVa;
+ auto r=[&](uint32_t a){return m?*reinterpret_cast<volatile uint32_t *>(m+a):0xDEADBEEFU;};
+ const uint32_t s0=r(0xC000);
+ uint32_t rr[4] {}, rp[4] {}, rd[4] {}, sr=0, sp=0, sd=0, ur=0, up=0, ud=0, ue=0, evAt=0;
+ const uint32_t reg[12] {0x4502,1,id,gc,1,0,0,0,0,0,d0,0};   // REGISTER_CONTEXT: flags KMD, idx, classe, mascara, wq 0, hwlrca
+ sr=g15Ct70Send(reg,12,rr,ur);
+ // politicas do i915 (guc_context_policy_init_v70): prioridade KMD_NORMAL 2, quantum 1 ms, preempcao 640 ms, slpc 0
+ const uint32_t pol[10] {0x100B,id,(0x2003U<<16)|1,2,(0x2001U<<16)|1,1000,(0x2002U<<16)|1,640000,(0x2005U<<16)|1,0};
+ if((sr>>28)==0xF)sp=g15Ct70Send(pol,10,rp,up);
+ const uint32_t der[2] {0x4503,id};
+ if((sr>>28)==0xF) {
+  sd=g15Ct70Send(der,2,rd,ud);
+  // G2H DEREGISTER_CONTEXT_DONE (evento 0x4600, dw1 = id)
+  for(ue=0;ue<1000000;ue+=10) {
+   for(uint32_t k=0;k<g15Ct70EvN && k<8;++k)if((g15Ct70Ev[k][0]&0xFFFF)==0x4600 && g15Ct70Ev[k][1]==id){evAt=k+1;break;}
+   if(evAt)break;
+   uint32_t dummy[4],rn=0; g15Ct70Recv(0x10000,dummy,rn); IODelay(10);
+  }
+ }
+ g15Clf(c); g15Clf(c+0x800/4); __asm__ volatile("mfence":::"memory");
+ const uint32_t hH=c[0],hT=c[1],hS=c[2],gH=c[0x200],gT=c[0x201],gS=c[0x202];
+ const bool good=(sr>>28)==0xF && (sd>>28)==0xF && evAt;
+ uint32_t rec[24] {good,d0,d1,cs,gc,uk,tail,sr,sp,sd,evAt,ur,up,ud,ue,hH,hT,hS,gH,gT,gS,g15E3ActN,s0,r(0xC000)};
+ IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70Ctx",rec,sizeof(rec));
+ static char msg[1400];
+ auto &a=g15E3Act; auto &e=g15Ct70Ev; auto &u=g15Ct70Up_;
+ snprintf(msg,sizeof(msg),"G15 GuC70 etapa3: ctx %s | lrc desc %08x:%08x cs %u classe %u uk %u tail %x r8 %x r9 %x | "
+  "reg %08x %08x (us %u) pol %08x %08x (us %u) dereg %08x (us %u) done %s ev#%u (us %u) | ev %08x %08x, %08x %08x, %08x %08x n %u | "
+  "descH h %x t %x st %x descG h %x t %x st %x | ctbup %x (us %u) | apple33 n %u: %x:%x %x:%x %x:%x %x:%x %x:%x %x:%x | "
+  "vistos regctb %u acoes %u submit %u | c000 %08x -> %08x",
+  good?"OK":"FALHOU",d0,d1,cs,gc,uk,tail,r8,r9,rr[0],rr[1],ur,rp[0],rp[1],up,sd,ud,evAt?"sim":"NAO",evAt,ue,
+  e[0][0],e[0][1],e[1][0],e[1][1],e[2][0],e[2][1],g15Ct70EvN,hH,hT,hS,gH,gT,gS,u[0],u[9],g15E3ActN,
+  a[0][0],a[0][1],a[1][0],a[1][1],a[2][0],a[2][1],a[3][0],a[3][1],a[4][0],a[4][1],a[5][0],a[5][1],
+  g15E3Seen[0],g15E3Seen[1],g15E3Seen[2],s0,r(0xC000));
+ panic("%s",msg);
+}
+// Patch no lugar da entrada (12 bytes): movabs rax,fn; jmp rax. Confere o prologo do disco antes.
+static const char *g15E3Entry(KernelPatcher &patcher,mach_vm_address_t address,size_t size,uint32_t off,const uint8_t (&pro)[12],const void *fn) {
+ if(size<off+12)return "Size";
+ auto site=reinterpret_cast<uint8_t *>(address+off);
+ if(memcmp(site,pro,12))return "Mismatch";
+ uint8_t rep[12] {0x48,0xb8,0,0,0,0,0,0,0,0,0xff,0xe0};
+ const auto p=reinterpret_cast<uint64_t>(fn); memcpy(rep+2,&p,8);
+ KernelPatcher::LookupPatch patch {&kextIntelTGL,pro,rep,12,1};
+ patcher.applyLookupPatch(&patch,site,13);patcher.clearError();
+ return memcmp(site,rep,12)?"PatchFailed":"Ready";
+}
+static void g15E3Install(KernelPatcher &patcher,mach_vm_address_t address,size_t size) {
+ static const uint8_t pCtb[12] {0x55,0x48,0x89,0xe5,0x41,0x56,0x53,0x48,0x83,0xec,0x20,0x49};   // 0x203e6
+ static const uint8_t pAct[12] {0x55,0x48,0x89,0xe5,0x48,0x89,0xf8,0x48,0x8b,0xbf,0x10,0x0a};   // 0x21810
+ static const uint8_t pMmio[12] {0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54};  // 0x2265a
+ static const uint8_t pSub[12] {0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54};   // 0x21baa
+ const char *st[4] {
+  g15E3Entry(patcher,address,size,0x203e6,pCtb,reinterpret_cast<const void *>(g15E3RegCtb)),
+  g15E3Entry(patcher,address,size,0x21810,pAct,reinterpret_cast<const void *>(g15E3Action)),
+  g15E3Entry(patcher,address,size,0x2265a,pMmio,reinterpret_cast<const void *>(g15E3Action)),
+  g15E3Entry(patcher,address,size,0x21baa,pSub,reinterpret_cast<const void *>(g15E3Submit))};
+ static char s[96]; snprintf(s,sizeof(s),"regctb %s acao %s mmio %s submit %s",st[0],st[1],st[2],st[3]);
+ g15Guc70E3=!strcmp(st[0],"Ready") && !strcmp(st[1],"Ready") && !strcmp(st[2],"Ready") && !strcmp(st[3],"Ready");
+ IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70E3",s);
+ SYSLOG("igfx","G15 GuC 70 etapa 3: %s",s);
+}
 // Etapa 1 do GuC 70: a Apple ainda fala a interface 33 depois do READY, entao o boot de teste termina aqui com os valores.
 __attribute__((noreturn,noinline)) static void g15Guc70ReadyPanic(uint64_t ret) {
  auto m=g15HangMmio;
@@ -4347,6 +4519,13 @@ static void g15Guc70WatchFire(thread_call_param_t,thread_call_param_t) {
  static const uint32_t regs[] {0xC000,0xCEE8,0xC314,0xC310,0xC300,0xC304,0xC308,0xC30C,0xC340,0xC050,0xC064,0xC068,
   0xC184,0xC188,0xC18C,0xC190,0xC194,0xC198,0xA188,0x130044,0xA278,0xD84,0x13816C,0x9424};
  uint32_t v[arrsize(regs)]; for(size_t i=0;i<arrsize(regs);++i)v[i]=r(regs[i]);
+ if(g15Guc70E3) {   // etapa 3: o 1o submitWorkItem nao veio em 25 s
+  auto &a=g15E3Act; auto &u=g15Ct70Up_;
+  panic("G15 GuC70 etapa3 vigia 25s: sem submit | vistos regctb %u acoes %u submit %u | ctbup %x selfcfg %08x ctl %08x | "
+   "apple33 n %u: %x:%x %x:%x %x:%x %x:%x %x:%x %x:%x | c000=%08x fw a188 %08x ack %08x",
+   g15E3Seen[0],g15E3Seen[1],g15E3Seen[2],u[0],u[2],u[8],g15E3ActN,a[0][0],a[0][1],a[1][0],a[1][1],a[2][0],a[2][1],
+   a[3][0],a[3][1],a[4][0],a[4][1],a[5][0],a[5][1],v[0],v[18],v[19]);
+ }
  uint32_t lg[16] {}; if(g15Guc70LogVa){for(int i=0;i<8;++i)lg[i]=g15Guc70LogVa[i];for(int i=0;i<8;++i)lg[8+i]=g15Guc70LogVa[0x400+i];}
  panic("G15 GuC70 vigia 25s: c000=%08x (ukernel %02x) cee8=%08x | dma ctl %08x sz %08x src %08x:%08x dst %08x:%08x | wopcm %08x %08x "
   "shim %08x %08x | prm %08x %08x %08x %08x %08x %08x | fw a188 %08x ack %08x a278 %08x d84 %08x | pm %08x 9424 %08x | "
@@ -4424,7 +4603,7 @@ template <size_t I> static uint64_t g15TrWrap(uint64_t a,uint64_t b,uint64_t c,u
  if(n<=3)SYSLOG("igfx","G15 rastro #%u >%s",q,g15TrNames[I]+3);
  const uint64_t r=reinterpret_cast<uint64_t(*)(uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t)>(g15TrOrg[I])(a,b,c,d,e,f);
  if(n<=3)SYSLOG("igfx","G15 rastro #%u <%s = %llx",q,g15TrNames[I]+3,r);
- if(I==8 && g15Guc70On && !checkKernelArgument("-wex-g15-guc70-nopanic"))g15Guc70ReadyPanic(r); // loadGuCBinary voltou (READY)
+ if(I==8 && g15Guc70On && !g15Guc70E3 && !checkKernelArgument("-wex-g15-guc70-nopanic"))g15Guc70ReadyPanic(r); // loadGuCBinary voltou (READY)
  // v17: o IGGarbageCollector::enable (15) nao rodou no GuC; v17b usa o createUkContext (10). Aplica ali os
  // WAs de motor do G15GtWa (no host so entram pelo tglCSBInitialize, que nao roda com GuC).
  if(I==10 && n==1)g15GucGtWaNow(g15HangMmio); // createUkContext: roda logo depois do GuC pronto (v17b)
@@ -4444,6 +4623,7 @@ __attribute__((noinline)) static void g15Sched4Trace(KernelPatcher &patcher,size
  uint32_t ok=0;
  const size_t from=fb?g15TrAccelCount:0, to=fb?g15TrCount:g15TrAccelCount;
  for(size_t i=from;i<to;++i) {
+  if(i==9 && g15Guc70E3)continue;   // etapa 3: registerCommandTransportBuffers trocado por patch na entrada
   KernelPatcher::RouteRequest req(g15TrNames[i],wraps[i],g15TrOrg[i]);
   if(patcher.routeMultiple(index,&req,1,address,size))++ok;
   patcher.clearError();
@@ -4755,7 +4935,10 @@ __attribute__((noinline)) static void g15Sched4Diag(KernelPatcher &patcher,size_
   // v2 (29/11): o panic do READY ia pelo rastro do loadGuCBinary, mas no 1o boot o Lilu ficou sem memoria de trampolim
   // ("not enough executable memory") e nao houve panic. Agora e patch no lugar, no caminho de sucesso (0x203a5, logo
   // depois de ler ukernel 0xF0): xor esi,esi; mov edx,7; call SafeForceWake (12 bytes) -> movabs rax,fn; call rax.
-  if(g15Guc70On && !checkKernelArgument("-wex-g15-guc70-nopanic")) {
+  // etapa 3 (padrao): o boot segue depois do READY ate o 1o submitWorkItem; -wex-g15-guc70-e2 / -noctb param antes
+  if(g15Guc70On && !checkKernelArgument("-wex-g15-guc70-e2") && !checkKernelArgument("-wex-g15-guc70-noctb")
+     && !checkKernelArgument("-wex-g15-guc70-nopanic"))g15E3Install(patcher,address,size);
+  if(g15Guc70On && !g15Guc70E3 && !checkKernelArgument("-wex-g15-guc70-nopanic")) {
    static const uint8_t okFind[12] {0x31,0xf6,0xba,0x07,0x00,0x00,0x00,0xe8,0x79,0x88,0x00,0x00};
    uint8_t okRepl[12] {0x48,0xb8,0,0,0,0,0,0,0,0,0xff,0xd0};
    const auto fnp=reinterpret_cast<uint64_t>(g15Guc70ReadyPanicNow); memcpy(okRepl+2,&fnp,8);
