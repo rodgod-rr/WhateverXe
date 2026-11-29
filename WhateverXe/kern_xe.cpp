@@ -4216,6 +4216,29 @@ __attribute__((noreturn,noinline)) static void g15Guc70ReadyPanic(uint64_t ret) 
   g15Guc70Rec[8],g15Guc70Rec[9],lg[0],lg[1],lg[2],lg[3],lg[4],lg[5],lg[6],lg[7]);
 }
 __attribute__((noreturn,noinline)) static void g15Guc70ReadyPanicNow() { g15Guc70ReadyPanic(1); }
+// v3 (29/11): o boot 2 travou depois do ADS sem nenhum dos dois panics. Vigia: 25 s depois do ADS (a espera da carga
+// da Apple da 15 s), le os registradores e o log do GuC de outra thread e panica, mostre onde a carga parou.
+static thread_call_t g15Guc70Watch {};
+static void g15Guc70WatchFire(thread_call_param_t,thread_call_param_t) {
+ auto m=g15HangMmio;
+ auto r=[&](uint32_t a){return m?*reinterpret_cast<volatile uint32_t *>(m+a):0xDEADBEEFU;};
+ static const uint32_t regs[] {0xC000,0xCEE8,0xC314,0xC310,0xC300,0xC304,0xC308,0xC30C,0xC340,0xC050,0xC064,0xC068,
+  0xC184,0xC188,0xC18C,0xC190,0xC194,0xC198,0xA188,0x130044,0xA278,0xD84,0x13816C,0x9424};
+ uint32_t v[arrsize(regs)]; for(size_t i=0;i<arrsize(regs);++i)v[i]=r(regs[i]);
+ uint32_t lg[16] {}; if(g15Guc70LogVa){for(int i=0;i<8;++i)lg[i]=g15Guc70LogVa[i];for(int i=0;i<8;++i)lg[8+i]=g15Guc70LogVa[0x400+i];}
+ panic("G15 GuC70 vigia 25s: c000=%08x (ukernel %02x) cee8=%08x | dma ctl %08x sz %08x src %08x:%08x dst %08x:%08x | wopcm %08x %08x "
+  "shim %08x %08x | prm %08x %08x %08x %08x %08x %08x | fw a188 %08x ack %08x a278 %08x d84 %08x | pm %08x 9424 %08x | "
+  "logst %08x %08x %08x %08x %08x %08x %08x %08x | dbg %08x %08x %08x %08x %08x %08x %08x %08x",
+  v[0],(v[0]>>8)&0xFF,v[1],v[2],v[3],v[4],v[5],v[6],v[7],v[8],v[9],v[10],v[11],v[12],v[13],v[14],v[15],v[16],v[17],
+  v[18],v[19],v[20],v[21],v[22],v[23],lg[0],lg[1],lg[2],lg[3],lg[4],lg[5],lg[6],lg[7],lg[8],lg[9],lg[10],lg[11],lg[12],
+  lg[13],lg[14],lg[15]);
+}
+static void g15Guc70WatchArm() {
+ if(g15Guc70Watch || checkKernelArgument("-wex-g15-guc70-nowatch"))return;
+ g15Guc70Watch=thread_call_allocate(g15Guc70WatchFire,nullptr);
+ if(!g15Guc70Watch)return;
+ uint64_t dl; clock_interval_to_deadline(25,kSecondScale,&dl); thread_call_enter_delayed(g15Guc70Watch,dl);
+}
 // G15 (28/11, v6): rastro do start no escalonador 4. Cada etapa escreve ">nome" antes e "<nome = r" depois, na tela
 // (-v); a ultima linha numa foto mostra onde travou. So integer/ponteiro nos 6 registradores de argumento (todas as
 // funcoes abaixo), so as 3 primeiras chamadas de cada.
@@ -4530,6 +4553,7 @@ static uint64_t g15AdsWrap(void *guc) {
   auto accel=*reinterpret_cast<uint8_t **>(static_cast<uint8_t *>(guc)+0x38);
   g15HangMmio=accel ? *reinterpret_cast<volatile uint8_t **>(accel+0x1240) : nullptr;
   if(r&0xFF)g15Ads70Build(guc,g15HangMmio);
+  g15Guc70WatchArm();
   IORegistryEntry::getRegistryRoot()->setProperty("G15GucAds70",g15Guc70Rec,sizeof(g15Guc70Rec));
   SYSLOG("igfx","G15 GuC 70 ADS: estado %u ads %08x sz %x log %08x devid %08x prm %08x %08x %08x %08x %08x %08x",
    g15Guc70Rec[9],g15Guc70Rec[0],g15Guc70Rec[1],g15Guc70Rec[2],g15Guc70Rec[4],g15Guc70Rec[10],g15Guc70Rec[11],
