@@ -4169,6 +4169,41 @@ __attribute__((noinline)) static void g15PcBoot(KernelPatcher &patcher,size_t in
  IORegistryEntry::getRegistryRoot()->setProperty("G15PlaneFlipHook",ok);
  if(!ok)g15PcActive=0;                           // sem o gancho do flip o passo 1 nao e seguro: fica recusado
 }
+// G15 (29/11, etapa 0 do GuC 70): em reboot quente depois de um boot com GuC o sistema travava em pontos aleatorios
+// (ate num printf do NVAccel); em boot frio passava. Suspeito: GuC (e a DMA dele no log/dados privados/ADS) vivo desde
+// o boot anterior. Logo no processKernel (antes do FB/acelerador e dos outros drivers da GPU): le GUC_STATUS, WOPCM e
+// o estado da GT; se o GuC estiver vivo, reseta o dominio do GuC (GDRST 0x941C bit 3, como o i915 intel_reset_guc).
+// Registro G15GucBoot = {estado (1 lido, 2 resetado, 3 sem MMIO, 4 sem forcewake), c000 antes, c340, c050, 0x190010,
+// RCS head, BCS head, gdrst depois, c000 depois, ack fw}. -wex-g15-gucsan-off so le. Roda em qualquer modo.
+static void g15GucBootSanitize(IOPCIDevice *pci) {
+ uint32_t rec[10] {};
+ IOMemoryMap *map=nullptr;
+ if(!pci || !(pci->configRead16(4)&2))rec[0]=3;
+ else map=pci->mapDeviceMemoryWithRegister(0x10,kIOMapInhibitCache);
+ auto m=map && map->getLength()>=0x1000000 ? reinterpret_cast<volatile uint8_t *>(map->getVirtualAddress()) : nullptr;
+ if(!m && !rec[0])rec[0]=3;
+ if(m) {
+  auto r=[&](uint32_t a){return *reinterpret_cast<volatile uint32_t *>(m+a);};
+  auto w=[&](uint32_t a,uint32_t v){*reinterpret_cast<volatile uint32_t *>(m+a)=v;(void)*reinterpret_cast<volatile uint32_t *>(m+a);};
+  w(0xA188,0x00010001);                                   // FORCEWAKE_GT
+  bool ack=false; for(unsigned i=0;i<500 && !ack;++i){ack=r(0x130044)&1;if(!ack)IODelay(100);}
+  rec[9]=ack;
+  rec[1]=r(0xC000);rec[2]=r(0xC340);rec[3]=r(0xC050);rec[4]=r(0x190010);rec[5]=r(0x2034);rec[6]=r(0x22034);
+  const bool alive=rec[1]!=~0U && (((rec[1]>>8)&0xFF) || (rec[1]&0xFE));
+  rec[0]=ack?1:4;
+  if(alive && !checkKernelArgument("-wex-g15-gucsan-off")) {
+   w(0x941C,1U<<3);                                       // GEN6_GDRST: GEN11_GRDOM_GUC
+   for(unsigned i=0;i<5000 && (r(0x941C)&(1U<<3));++i)IODelay(100);
+   rec[7]=r(0x941C);rec[8]=r(0xC000);rec[0]=2;
+  }
+  w(0xA188,0x00010000);
+  map->release();
+ }
+ IORegistryEntry::getRegistryRoot()->setProperty("G15GucBoot",rec,sizeof(rec));
+ SYSLOG("igfx","G15 GuC no boot: estado %u c000=%08x (ukernel %02x) c340=%08x c050=%08x irq=%08x rcs=%x bcs=%x | gdrst=%08x c000 depois=%08x fw=%u",
+  rec[0],rec[1],(rec[1]>>8)&0xFF,rec[2],rec[3],rec[4],rec[5],rec[6],rec[7],rec[8],rec[9]);
+}
+
 // G15 (28/11): no teste do escalonador 4 (-wex-g15-sched4, sem -disablegfxfirmware) os ganchos de DISPLAY do WEX
 // precisam continuar (IRQ do framebuffer, threading do controlador, capturas); sem eles o boot trava em pontos
 // aleatorios antes do acelerador. Os ganchos do escalonador de host (IGInterruptBridge/submit/wait/CSB/RPS/recuperacao)
@@ -5947,6 +5982,7 @@ void XE::processKernel(KernelPatcher &patcher, DeviceInfo *info) {
 	adlsBootVideo.verbose = checkKernelArgument("-v");
 	// This must precede tglLoadHDMIWiring, tglPrepareMMIOUC and TGL FIA reads.
 	auto physicalGPU = OSDynamicCast(IOPCIDevice, info->videoBuiltin);
+	g15GucBootSanitize(physicalGPU); // G15 GuC 70 etapa 0: GuC vivo do boot anterior (reboot quente)
 	selectProfile(XELP::deviceProfile(physicalGPU));
     // ADLP_LOAD_ONLY_KERNEL: do not enter TGL MMIO/FIA, bootstrap or VM setup.
     const auto physicalEntry=XELP::deviceEntry(xeProfile.identity);
