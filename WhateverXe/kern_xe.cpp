@@ -4339,6 +4339,19 @@ static volatile uint32_t g15Ct70Want[4] {0,0,0,~0U};
 // de motor classe, 12 instancia, 13 MODE_DONE ligado, 14 MODE_DONE desligado, 15 ultimo hxg0 de 9
 static uint32_t g15E4Ev[16] {};
 static int32_t g15E5PendOn {};   // MODE_SET enable (FAST) sem MODE_DONE ainda
+// Etapa 6 v3: politica por contexto ajustavel (Geekbench 29/11: compute parado com quantum de 1 ms, suspeita de livelock
+// de preempcao). wexg15gucq=<us> (quantum, padrao 1000 do i915), wexg15gucpt=<us> (timeout de preempcao, padrao 640000).
+// Valores em uso em G15Guc70E6[...]: nao ha campo livre, vao no registro G15Guc70Pol.
+static uint32_t g15E6Pol(int i) {
+ static uint32_t v[2] {0,0}; static bool lido=false;
+ if(!lido) {
+  uint32_t q=1000,pt=640000;
+  PE_parse_boot_argn("wexg15gucq",&q,sizeof(q)); PE_parse_boot_argn("wexg15gucpt",&pt,sizeof(pt));
+  v[0]=q; v[1]=pt; lido=true;
+  IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70Pol",v,sizeof(v));
+ }
+ return v[i];
+}
 __attribute__((noreturn,noinline)) static void g15E4Panic(const char *what,uint32_t v0,uint32_t v1,uint32_t v2);
 static void g15Ct70OnEvent(const uint32_t *msg) {
  const uint32_t a=msg[0]&0xFFFF; auto &e=g15E4Ev; ++e[0];
@@ -4528,7 +4541,7 @@ __attribute__((noreturn,noinline)) static void g15E3Submit(void *,uint32_t uk,co
  const uint32_t reg[12] {0x4502,1,id,gc,1,0,0,0,0,0,d0,0};   // REGISTER_CONTEXT: flags KMD, idx, classe, mascara, wq 0, hwlrca
  sr=g15Ct70Send(reg,12,rr,ur);
  // politicas do i915 (guc_context_policy_init_v70): prioridade KMD_NORMAL 2, quantum 1 ms, preempcao 640 ms, slpc 0
- const uint32_t pol[10] {0x100B,id,(0x2003U<<16)|1,2,(0x2001U<<16)|1,1000,(0x2002U<<16)|1,640000,(0x2005U<<16)|1,0};
+ uint32_t pol[10] {0x100B,id,(0x2003U<<16)|1,2,(0x2001U<<16)|1,g15E6Pol(0),(0x2002U<<16)|1,g15E6Pol(1),(0x2005U<<16)|1,0};
  if((sr>>28)==0xF)sp=g15Ct70Send(pol,10,rp,up);
  const uint32_t der[2] {0x4503,id};
  if((sr>>28)==0xF) {
@@ -4708,7 +4721,7 @@ static uint64_t g15E4Submit(void *,uint32_t uk,const uint32_t *desc,uint32_t cs,
   g15E4Send(reg,12);
   e->st=1; ++s[1]; if(++s[7]>s[8])s[8]=s[7];
   // politicas do i915 (guc_context_policy_init_v70): prioridade KMD_NORMAL 2, quantum 1 ms, preempcao 640 ms, slpc 0
-  const uint32_t pol[10] {0x100B,id,(0x2003U<<16)|1,2,(0x2001U<<16)|1,1000,(0x2002U<<16)|1,640000,(0x2005U<<16)|1,0};
+  uint32_t pol[10] {0x100B,id,(0x2003U<<16)|1,2,(0x2001U<<16)|1,g15E6Pol(0),(0x2002U<<16)|1,g15E6Pol(1),(0x2005U<<16)|1,0};
   g15E4Send(pol,10);
  }
  s[12]=e->id; g15E4LastHc=key; g15E4LastLrc=lrc; e->cpu=lrc;
