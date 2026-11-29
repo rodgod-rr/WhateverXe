@@ -4371,7 +4371,8 @@ __attribute__((noreturn,noinline)) static void g15E4Panic(const char *what,uint3
 // 22 RESET_CTL do RCS antes, 23 us do GDRST, 24 ultimo gatilho (1 falha, 2 CAT, 3 timeout, 4 vigia, 5 GuC sem resposta), 25 envios adiados
 // com o GuC parado, 26 reparos leves, 27 0xC340, 28 0xC050, 29 MODE_IDLE que nao veio (mascara), 30 crash/excecao do GuC,
 // 31 GDRST que nao limpou | v3: 32 chutes pedidos, 33 contextos desligados/religados no chute, 34 semaforos pulados no
-// chute, 35 chutados fora de semaforo, 36 stamps orfaos concluidos, 37 tipo do ultimo timeout (IGHwCsType)
+// chute, 35 chutados fora de semaforo, 36 stamps orfaos concluidos, 37 tipo do ultimo timeout (IGHwCsType), 38 contextos
+// morrendo (sem anel/LRC/tarefa) pulados
 static uint32_t g15E7[40] {};
 static volatile uint32_t g15E7KickCls {};
 static const uint8_t *g15E7Lut {}, *g15E7LutSci {};
@@ -5485,7 +5486,7 @@ static volatile uint32_t *g15E7Ring(const G15E4Ctx *e,uint32_t &sz) {
  if(!ring || (reinterpret_cast<uint64_t>(ring)>>47)!=0x1FFFF || sz<0x1000 || sz>0x200000 || (sz&(sz-1))){++g15E7[18];return nullptr;}
  return ring;
 }
-static void g15E7Nop(const G15E4Ctx *e,uint32_t h,uint32_t t) {
+static void g15E7Nop(const G15E4Ctx *e,uint32_t h,uint32_t t,bool semOnly=false) {
  uint32_t sz=0; auto ring=g15E7Ring(e,sz); if(!ring)return;
  uint32_t p=(h&0x1FFFFC)&(sz-1); const uint32_t end=(t&0x1FFFF8)&(sz-1);
  uint32_t rem=(end+sz-p)&(sz-1);
@@ -5498,7 +5499,7 @@ static void g15E7Nop(const G15E4Ctx *e,uint32_t h,uint32_t t) {
   else if(ty==2 || ty==3)len=(d&0xFF)+2;
   else {++g15E7[18];break;}
   if(len*4>rem){++g15E7[18];break;}
-  if(op==0x31 || op==0x1C) {
+  if((op==0x31 && !semOnly) || op==0x1C) {
    for(uint32_t k=0;k<len;++k)ring[((p+4*k)&(sz-1))/4]=0;
    if(op==0x31)++g15E7[16]; else ++g15E7[17];
   }
@@ -5509,8 +5510,23 @@ static void g15E7Nop(const G15E4Ctx *e,uint32_t h,uint32_t t) {
 // Imagem do contexto pronta para reenvio a partir de h: com scrub, imagem limpa da Apple (beginReset/endReset: imagem
 // segura no RCS, PDPs, registradores do anel), como o lrc_init_regs do i915, e o anel anulado de h ate o tail; sempre:
 // head = h, tail mantido e BB_STATE = PPGTT fora de batch (sem retomar um batch velho da imagem; init_common_regs do i915).
+// v4 (R1 16:21: page fault no initRingGPUVirtualAddress dentro do endReset: o contexto de um processo morto ja tinha o
+// buffer do anel solto, antes do cleanupSharedPrivateData que o tira da nossa tabela). Contexto morrendo = sem anel, sem
+// LRC ou sem tarefa: nao toca na Apple, so descarta o trabalho (head = tail).
+static bool g15E7Alive(const G15E4Ctx *e) {
+ auto hc=reinterpret_cast<const uint8_t *>(e->hc); if(!hc)return false;
+ auto rb=*reinterpret_cast<uint8_t *const *>(hc+0xb0);
+ return rb && *reinterpret_cast<void *const *>(rb+0x80) && *reinterpret_cast<void *const *>(hc+0x98) &&
+  *reinterpret_cast<void *const *>(hc+0x58) && *reinterpret_cast<void *const *>(hc+0x50);
+}
+static uint32_t g15E7Dying {};
 static void g15E7Fix(G15E4Ctx *e,uint32_t h,bool scrub) {
  auto lrc=e->cpu; if(!lrc)return;
+ if(!g15E7Alive(e)) {
+  ++g15E7Dying; g15E7[38]=g15E7Dying;
+  g15E7Flush(lrc+0x1000/4,0x40); lrc[0x1014/4]=lrc[0x101C/4]&0x1FFFF8; g15E7Flush(lrc+0x1000/4,0x40);
+  return;
+ }
  g15E7Flush(lrc+0x1000/4,0x80);
  const uint32_t t=lrc[0x101C/4];
  if(scrub && g15E7BeginReset && g15E7EndReset) {
@@ -5554,15 +5570,15 @@ static void g15E7KickRun(uint32_t kc) {
   e.st=1; ++g15E7[33];
   g15E7Flush(e.cpu+0x1000/4,0x40);
   const uint32_t h=e.cpu[0x1014/4]&0x1FFFFC, t=e.cpu[0x101C/4]&0x1FFFF8;
+  if(!g15E7Alive(&e)){++g15E7Dying;g15E7[38]=g15E7Dying;continue;}   // v4: morrendo, a Apple solta (fica desligado)
   uint32_t sz=0; auto ring=g15E7Ring(&e,sz);
   if(ring && h!=t) {
    const uint32_t p=h&(sz-1); g15Clf(ring+p/4); __asm__ volatile("mfence":::"memory");
    const uint32_t d=ring[p/4];
-   if((d>>29)==0 && ((d>>23)&0x3F)==0x1C) {
-    const uint32_t len=(d&0xFF)+2;
-    for(uint32_t k=0;k<len;++k){ring[((p+4*k)&(sz-1))/4]=0;g15Clf(ring+((p+4*k)&(sz-1))/4);}
-    __asm__ volatile("mfence":::"memory"); ++g15E7[34];
-   } else ++g15E7[35];
+   // v4: parado num semaforo -> anula todos os MI_SEMAPHORE_WAIT pendentes desse contexto (a v3 so o 1o: 7 recuperacoes
+   // completas em 1 min no R1 de 16:19, o contexto parava no semaforo seguinte); os batches ficam
+   if((d>>29)==0 && ((d>>23)&0x3F)==0x1C){++g15E7[34];g15E7Nop(&e,h,t,true);}
+   else ++g15E7[35];
   }
   if(h!=t)g15E7Enable(&e);
  }
@@ -5728,6 +5744,7 @@ static bool g15E7Full() {
    e.st=5; if(!e.cpu)continue;
    const bool g=g15E7G[i]&1, run=g15E7G[i]&2; const int eng=(g15E7G[i]>>2)&3;
    g15E7Flush(e.cpu+0x1000/4,0x40);
+   if(!g15E7Alive(&e)){g15E7Fix(&e,0,false);continue;}   // v4: contexto morrendo nao volta ao GuC (trabalho descartado)
    const uint32_t h=run?head[eng]:e.cpu[0x1014/4];
    if(g || run)g15E7Fix(&e,h,g);
    if((h&0x1FFFFC)==(e.cpu[0x101C/4]&0x1FFFF8))continue;   // sem trabalho: registra no proximo envio
