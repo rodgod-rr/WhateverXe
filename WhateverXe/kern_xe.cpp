@@ -4374,7 +4374,8 @@ __attribute__((noreturn,noinline)) static void g15E4Panic(const char *what,uint3
 // chute, 35 chutados fora de semaforo, 36 stamps orfaos concluidos, 37 tipo do ultimo timeout (IGHwCsType), 38 contextos
 // morrendo (sem anel/LRC/tarefa) pulados, 39 v6: contextos desregistrados na entrada do free (antes de soltar o anel)
 // 7b: 40 canais devolvidos ao IOAccel, 41 deles em parada de fila (em+0x94 = 4), 42 resetGraphicsEngine (nosso), 43
-// contextos reparados nele, 44 stamps orfaos sem dono, 45 recuperacoes completas por restart repetido, 46 ultimo idx, 47 -
+// contextos reparados nele, 44 stamps orfaos sem dono, 45 recuperacoes completas por restart repetido, 46 ultimo idx, 47 v2:
+// stamps forcados (restart que nao terminou ou 2o restart do idx)
 static uint32_t g15E7[48] {};
 static volatile uint32_t g15E7KickCls {};
 static const uint8_t *g15E7Lut {}, *g15E7LutSci {};
@@ -4712,6 +4713,9 @@ __attribute__((noreturn,noinline)) static void g15E4Panic(const char *what,uint3
   if(L2+200<sizeof(msg))snprintf(msg+L2,sizeof(msg)-L2," | e7 cat %u (id %x flt %08x %08x:%08x) rst %u ef %u rec %u c000 %08x reg %u env %u limpos %u bb %u sem %u parse %u to %u adiados %u leves %u gold %x",
    g15E7[0],g15E7[1],g15E7[2],g15E7[3],g15E7[4],g15E7[5],g15E7[7],g15E7[10],g15E7[12],g15E7[13],g15E7[14],g15E7[15],
    g15E7[16],g15E7[17],g15E7[18],g15E7[19],g15E7[25],g15E7[26],g15E7[21]);
+  const size_t L3=strnlen(msg,sizeof(msg));
+  if(L3+200<sizeof(msg))snprintf(msg+L3,sizeof(msg)-L3," | e7b canal %u parada %u rge %u rgectx %u orfaos %u/%u recrest %u idx %u forca %u chutes %u | cat ids %x %x %x %x",
+   g15E7[40],g15E7[41],g15E7[42],g15E7[43],g15E7[44],g15E7[36],g15E7[45],g15E7[46],g15E7[47],g15E7[32],g15E7Cat[0],g15E7Cat[1],g15E7Cat[2],g15E7Cat[3]);
  }
  panic("%s",msg);
 }
@@ -5694,9 +5698,38 @@ static G15E4Ctx *g15E7Owner(uint32_t idx,bool &pend) {   // sob g15E4Lock
  }
  return nullptr;
 }
+// 7b v2: descarta o trabalho pendente do contexto (desliga no GuC, head = tail) e conclui o stamp do canal dele
+// (slot = enviado + signalStampUpdate), como o stampban do host. Para o restart que nao termina (R1 18:12: o mesmo idx
+// voltou a estourar ate o freio, com o resetHardwareAndReplay do RCS repetindo enquanto o stamp novo nao chega).
+static void g15E7Force(G15E4Ctx *e) {   // sob g15E4Lock
+ if(!e || !e->cpu)return;
+ if(e->st==3 && !g15E7Dead) {
+  g15E4Want(0x1002,e->id,0); const uint32_t q[3] {0x1001,e->id,0}; g15E4Send(q,3); g15E4Wait(0x1002,e->id); g15E4Want(0,0);
+  e->st=1;
+ }
+ g15E7Flush(e->cpu+0x1000/4,0x40);
+ g15E7Fix(e,e->cpu[0x101C/4],false);
+}
+static void g15E7ForceStamp(const uint8_t *hc) {
+ auto accel=*reinterpret_cast<uint8_t *const *>(hc+0x50); auto ch=*reinterpret_cast<uint8_t *const *>(hc+0xb8);
+ auto em=accel?*reinterpret_cast<void *const *>(accel+0x380):nullptr;
+ if(em && ch && g15E7StampDone(em,*reinterpret_cast<const uint32_t *>(ch+0x20)))++g15E7[47];
+}
 static bool g15E7ResetEngine(void *,void *hcv) {
  ++g15E7[42];
  if(!hcv || !g15E4Lock || g15E7Dead)return true;
+ {   // 7b v2: o mesmo hc de novo em < 3 s = o stamp novo nao chegou -> descarta o trabalho e conclui o stamp
+  static uint64_t lastHc=0, lastT=0; uint64_t now=0; absolutetime_to_nanoseconds(mach_absolute_time(),&now);
+  const bool again=reinterpret_cast<uint64_t>(hcv)==lastHc && now-lastT<3000000000ULL;
+  lastHc=reinterpret_cast<uint64_t>(hcv); lastT=now;
+  if(again) {
+   IOLockLock(g15E4Lock);
+   auto e=g15E4Find(reinterpret_cast<uint64_t>(hcv)); if(e && g15E7Alive(e))g15E7Force(e);
+   IOLockUnlock(g15E4Lock);
+   g15E7ForceStamp(static_cast<const uint8_t *>(hcv));   // o restart segura o hc vivo
+   return true;
+  }
+ }
  IOLockLock(g15E4Lock);
  if(auto e=g15E4Find(reinterpret_cast<uint64_t>(hcv)); e && e->cpu && g15E7Alive(e) && !g15E7Dead) {
   if(e->st==3) {
@@ -5887,10 +5920,10 @@ static void g15E7Fire(thread_call_param_t,thread_call_param_t) {
   }
  }
  if(full) {
-  static uint64_t hist[6] {}; static uint32_t hi=0;
-  if(hist[hi%6] && now-hist[hi%6]<60000000000ULL && !checkKernelArgument("-wex-g15-guc70-semlaco"))
-   g15E4Panic("etapa 7: recuperacao em laco (6 em 60 s; gatilho, c000, culpados limpos)",g15E7Trig,g15E7[12],g15E7[15]);
-  hist[hi++%6]=now;
+  static uint64_t hist[10] {}; static uint32_t hi=0;   // 7b v2: freio de 6 para 10 em 60 s
+  if(hist[hi%10] && now-hist[hi%10]<60000000000ULL && !checkKernelArgument("-wex-g15-guc70-semlaco"))
+   g15E4Panic("etapa 7: recuperacao em laco (10 em 60 s; gatilho, c000, culpados limpos)",g15E7Trig,g15E7[12],g15E7[15]);
+  hist[hi++%10]=now;
   g15E7[24]=g15E7Trig; __atomic_exchange_n(&g15E7RstN,0,__ATOMIC_RELAXED);
   catDone=g15E7CatN;
   if(!g15E7Full())g15E4Panic("etapa 7: recarga do GuC falhou (c000, GDRST us, MODE_IDLE faltando)",g15E7[12],g15E7[23],g15E7[29]);
@@ -5970,6 +6003,12 @@ static uint64_t g15EvtTimeoutWrap(void *self,uint64_t idx,uint64_t c,uint64_t d,
      static uint64_t rT[64] {}; static uint32_t rN[64] {};
      rN[i]=(rT[i] && now-rT[i]<30000000000ULL)?rN[i]+1:1; rT[i]=now;
      if(rN[i]>=3){rN[i]=0;++g15E7[45];__atomic_or_fetch(&g15E7Want,0x10U,__ATOMIC_RELAXED);g15E7Kick(0,3);return 0;}
+     if(rN[i]==2 && IOLockTryLock(g15E4Lock)) {   // 7b v2: 2o restart do idx em 30 s -> descarta e conclui o stamp
+      bool p2=false; G15E4Ctx *o2=g15E7Owner(i,p2); if(o2)g15E7Force(o2);
+      IOLockUnlock(g15E4Lock);
+      if(g15E7StampDone(self,i))++g15E7[47];
+      return 0;
+     }
      ++g15E7[40]; if(rtype==4)++g15E7[41];
      return reinterpret_cast<uint64_t>(ch);
     }
