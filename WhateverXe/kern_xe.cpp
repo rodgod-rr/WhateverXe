@@ -4173,6 +4173,10 @@ __attribute__((noinline)) static void g15PcBoot(KernelPatcher &patcher,size_t in
 // precisam continuar (IRQ do framebuffer, threading do controlador, capturas); sem eles o boot trava em pontos
 // aleatorios antes do acelerador. Os ganchos do escalonador de host (IGInterruptBridge/submit/wait/CSB/RPS/recuperacao)
 // continuam so com -disablegfxfirmware.
+// G15 (29/11): no modo firmware o boot trava quando o start do FB e o do acelerador correm juntos (pontos variados:
+// FB start, logo apos registerWithFramebufferController, initInterruptBridge); sem acelerador sobe. O start do
+// acelerador espera o do FB terminar (ate 30 s). -wex-g15-sched4-noserial desliga.
+static volatile bool g15FbStartDone {};
 static bool g15DisplayFwGate() {
  return checkKernelArgument("-disablegfxfirmware") || checkKernelArgument("-wex-g15-sched4");
 }
@@ -16096,6 +16100,7 @@ bool XE::wrapTGLFramebufferStart(IOService *that, IOService *provider) {
  tglRecordStartOrder(4,that,9,0,0,result);
 	tglFBIRQPublish();
 	IORegistryEntry::getRegistryRoot()->setProperty("TGLFramebufferStartResult", result);
+	__atomic_store_n(&g15FbStartDone,true,__ATOMIC_RELEASE);
  // Inspect the actual donor BAR map after framebuffer startup. This does
  // not change mapping attributes, page tables, registers or accelerator state.
  const bool venturaInspection=(XELP::kernelOS(version)==XELP::OS::Ventura);
@@ -16284,6 +16289,13 @@ bool XE::wrapTGLAcceleratorStart(IOService *that, IOService *provider) {
   }
 	}
 	tglObserveAccelerator(that, 2, false, 0, reinterpret_cast<uintptr_t>(provider));
+	if (checkKernelArgument("-wex-g15-sched4") && !checkKernelArgument("-disablegfxfirmware") &&
+	    !checkKernelArgument("-wex-g15-sched4-noserial")) {
+		uint32_t ms=0;
+		while (!__atomic_load_n(&g15FbStartDone,__ATOMIC_ACQUIRE) && ms<30000) {IOSleep(20);ms+=20;}
+		IORegistryEntry::getRegistryRoot()->setProperty("G15Sched4WaitFB",ms,32);
+		SYSLOG("igfx","G15 sched4: acelerador esperou o start do FB %u ms (%s)",ms,g15FbStartDone?"FB pronto":"TEMPO ESGOTADO");
+	}
 	SYSLOG("igfx", "TGL accelerator start entered");
 	bool result = FunctionCast(wrapTGLAcceleratorStart, callbackXE->orgTGLAcceleratorStart)(that, provider);
 	if (result) IORegistryEntry::getRegistryRoot()->setProperty("TGLIOSurfaceCCSAtStart",
