@@ -15031,7 +15031,11 @@ bool XE::processKextFull(KernelPatcher &patcher, size_t index, mach_vm_address_t
    }
    // Diagnostic A/B: omit only r285's host frequency callback; retain HiZ and GUI fixes.
    // Default behavior is unchanged. Remove the argument to restore frequency control.
-   if(tglAcceleratorRequested && checkKernelArgument("-disablegfxfirmware") &&
+   // G15 GuC 70 etapa 6 v4 (29/11): no modo firmware o pmNotify da Apple tambem e o stub Unsupported e ninguem pede
+   // frequencia: a GT ficava em RPn (300 MHz) com carga (Geekbench parado no compute). O mesmo governador do host serve
+   // (ocupacao pelo contador do RC6). -wex-g15-guc70-norps volta ao stub.
+   if(tglAcceleratorRequested && (checkKernelArgument("-disablegfxfirmware") ||
+      (checkKernelArgument("-wex-g15-guc70") && !checkKernelArgument("-wex-g15-guc70-norps"))) &&
       !checkKernelArgument("-wex-no-host-rps")) {
     const bool ready=xelpInstallHostRPS(patcher,index,address,size);
     IORegistryEntry::getRegistryRoot()->setProperty("TGLHostRPSReady",ready);
