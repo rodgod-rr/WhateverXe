@@ -15108,11 +15108,11 @@ bool XE::processKextFull(KernelPatcher &patcher, size_t index, mach_vm_address_t
      adlsDC6On=patcher.solveSymbol<mach_vm_address_t>(index,"__ZN31AppleIntelFramebufferController11enableHWDC6Ev",address,size);
      adlsDC6Off=patcher.solveSymbol<mach_vm_address_t>(index,"__ZN31AppleIntelFramebufferController12disableHWDC6Ev",address,size);
      g15PsrBoot(patcher,index,address,size,orgTGLFastRegisterWrite!=0); // G15 PSR: so com o boot-arg wexg15psr
-     // G15 (29/11): o rastro do FB (29 rotas) esgotava a memoria de trampolins do Lilu (4096 B, compartilhada; ja no
-     // limite no modo host) e, conforme a ordem de carga, faltava rota do WEX (mux/PSR/display) ou do G15PM -> trava
-     // aleatoria quando a UHD assume o framebuffer. Agora so com -wex-g15-sched4-trace.
+     // G15 (29/11): sem o rastro do FB o boot volta a parar no stage 4 (registerWithFramebufferController), como nas
+     // v2-v4 de 28/11; com ele (v8+) passava quase sempre (o atraso das linhas na tela evita uma corrida FB x acelerador).
+     // Fica ligado; -wex-g15-sched4-notrace tira (as 29 rotas pesam na memoria de trampolins do Lilu).
      if(checkKernelArgument("-wex-g15-sched4") && !checkKernelArgument("-disablegfxfirmware") &&
-        checkKernelArgument("-wex-g15-sched4-trace"))
+        !checkKernelArgument("-wex-g15-sched4-notrace"))
       g15Sched4Trace(patcher,index,address,size,true); // G15 sched4 v8: rastro do framebuffer
      g15MuxBoot(patcher,index,address,size); // G15 mux PS8461E: sysctl debug.g15edp_recover (recoverDPLink da Apple)
      g15PcBoot(patcher,index,address,size,orgTGLRegisterWrite); // G15 #131 passo 1: par do doador antes de cada flip
@@ -16604,6 +16604,22 @@ static void g15GucStart(void *accel,uint32_t sched) {
  if(g15GucDumpCall){uint64_t dl;clock_interval_to_deadline(5000,1000000,&dl);thread_call_enter_delayed(g15GucDumpCall,dl);}
 }
 
+// G15 (29/11): vigia do "muro do stage 4". Armado no fim do registerWithFramebufferController; se em 30 s o start do
+// acelerador nao chegou ao stage 5 (initHardwareStatusPageMemory), panica: distingue travamento mutuo (FB x acelerador;
+// o vigia roda) de trava dura (nem o vigia roda). -wex-g15-stage4-nowatch desliga.
+static uint32_t g15StageMax {};
+static thread_call_t g15Stage4Call {};
+static void g15Stage4Fire(thread_call_param_t,thread_call_param_t) {
+ if(__atomic_load_n(&g15StageMax,__ATOMIC_RELAXED)>=5)return;
+ panic("G15 sched4: start do acelerador parado 30 s depois do stage 4 (registerWithFramebufferController) -> travamento "
+  "mutuo FB x acelerador, nao trava dura");
+}
+static void g15Stage4WatchArm() {
+ if(g15Stage4Call || checkKernelArgument("-wex-g15-stage4-nowatch"))return;
+ g15Stage4Call=thread_call_allocate(g15Stage4Fire,nullptr);
+ if(g15Stage4Call){uint64_t dl;clock_interval_to_deadline(30,kSecondScale,&dl);thread_call_enter_delayed(g15Stage4Call,dl);}
+}
+
 // Separate bounded startup history: no private-object reads or additional MMIO.
 void XE::tglObserveAccelerator(IOService *that, uint32_t stage, bool done, uint64_t result, uint64_t detail) {
 	static uint32_t sequence {};
@@ -16633,7 +16649,9 @@ void XE::tglObserveAccelerator(IOService *that, uint32_t stage, bool done, uint6
 			sched, st[0], st[1], st[2], (st[2] >> 8) & 0xFF, st[2] & 0xFE);
 		IOLog("G15 sched4 fim: escalonador=%u GUC_STATUS=%08x ukernel=%02x\n", sched, st[2], (st[2] >> 8) & 0xFF);
 		g15GucStart(that, sched);
+		g15Stage4WatchArm();
 	}
+	if (stage >= 5) __atomic_store_n(&g15StageMax, stage, __ATOMIC_RELAXED);
 	if (callbackXE->adlnDetected)
 		IOLog("AlderLakeN native stage=%u done=%u result=%llx detail=%llx\n",stage,done,result,detail);
 }
