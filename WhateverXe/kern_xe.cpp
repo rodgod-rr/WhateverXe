@@ -15108,7 +15108,11 @@ bool XE::processKextFull(KernelPatcher &patcher, size_t index, mach_vm_address_t
      adlsDC6On=patcher.solveSymbol<mach_vm_address_t>(index,"__ZN31AppleIntelFramebufferController11enableHWDC6Ev",address,size);
      adlsDC6Off=patcher.solveSymbol<mach_vm_address_t>(index,"__ZN31AppleIntelFramebufferController12disableHWDC6Ev",address,size);
      g15PsrBoot(patcher,index,address,size,orgTGLFastRegisterWrite!=0); // G15 PSR: so com o boot-arg wexg15psr
-     if(checkKernelArgument("-wex-g15-sched4") && !checkKernelArgument("-disablegfxfirmware"))
+     // G15 (29/11): o rastro do FB (29 rotas) esgotava a memoria de trampolins do Lilu (4096 B, compartilhada; ja no
+     // limite no modo host) e, conforme a ordem de carga, faltava rota do WEX (mux/PSR/display) ou do G15PM -> trava
+     // aleatoria quando a UHD assume o framebuffer. Agora so com -wex-g15-sched4-trace.
+     if(checkKernelArgument("-wex-g15-sched4") && !checkKernelArgument("-disablegfxfirmware") &&
+        checkKernelArgument("-wex-g15-sched4-trace"))
       g15Sched4Trace(patcher,index,address,size,true); // G15 sched4 v8: rastro do framebuffer
      g15MuxBoot(patcher,index,address,size); // G15 mux PS8461E: sysctl debug.g15edp_recover (recoverDPLink da Apple)
      g15PcBoot(patcher,index,address,size,orgTGLRegisterWrite); // G15 #131 passo 1: par do doador antes de cada flip
