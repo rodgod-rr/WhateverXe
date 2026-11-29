@@ -4232,6 +4232,8 @@ static bool g15Guc70On {};
 static uint32_t g15Guc70Ver {}, g15Guc70Dma {}, g15Guc70Priv {};
 static uint32_t g15Guc70Rec[16] {};   // G15GucAds70: ads ggtt, tamanho, log ggtt, priv off, devid, fusivel, vd, ve, dbs, estado, prm[0..5]
 static volatile uint32_t *g15Guc70LogVa {};   // 1a pagina do log do GuC (estados dos buffers)
+static volatile uint32_t *g15Guc70CtbVa {};   // etapa 2: blob do CTB 70 (descritores H2G/G2H, H2G 4K, G2H 16K)
+static uint32_t g15Guc70CtbG {};               // endereco GGTT do blob
 static volatile uint8_t *g15HangMmio;
 __attribute__((noreturn,noinline)) static void g15GuCFailPanic(volatile uint8_t *status) {
  static const uint32_t regs[] {0xC000,0xC050,0xC340,0xC314,0xC064,0xC180,0xC184,0xC300,0xC304,0xC188,0xC18C,0xC190,0xC194,0xC198};
@@ -4243,11 +4245,82 @@ __attribute__((noreturn,noinline)) static void g15GuCFailPanic(volatile uint8_t 
   g15Guc70On?"70":"33/35",v[0],v[0]&0xFE,(v[0]>>8)&0xFF,
   v[1],v[2],v[3],v[4],v[5],v[7],v[8],v[6],v[9],v[10],v[11],v[12],v[13],g15Guc70Rec[0],g15Guc70Rec[1],g15Guc70Rec[2],g15Guc70Rec[4]);
 }
+// Etapa 2 do GuC 70 (docs/GUC70-PLANO.md): CTB da interface 70 (i915 intel_guc_ct.c), logo depois do READY, antes da
+// Apple registrar o CTB antigo. Blob no buffer do ADS (g15Ads70Build): descritor H2G +0, descritor G2H +0x800, H2G +0x1000
+// (4K), G2H +0x2000 (16K). Registro por SELF_CFG (MMIO HXG em GEN11_SOFT_SCRATCH 0x190240..0x19024C, aviso em
+// GEN11_GUC_HOST_INTERRUPT 0x1901F0), G2H antes do H2G como o i915, depois CONTROL_CTB enable; H2G de teste
+// UPDATE_SCHEDULING_POLICIES_KLV (RENDER_COMPUTE_YIELD 100 ms / 50 %, o mesmo do i915) como REQUEST com fence; a resposta
+// e lida do G2H por polling (o tratador da interrupcao GuC->host fica para quando a Apple deixar de falar 33).
+// Resultado em texto (vai no panic) e no registro G15Guc70Ctb.
+static inline void g15Clf(volatile void *p){__asm__ volatile("clflush (%0)"::"r"(p):"memory");}
+static void g15Guc70CtbTest(char *out,size_t n) {
+ auto m=g15HangMmio; auto c=g15Guc70CtbVa;
+ if(!m || !c){snprintf(out,n,"ctb: sem mmio/blob");return;}
+ auto r=[&](uint32_t a){return *reinterpret_cast<volatile uint32_t *>(m+a);};
+ auto w=[&](uint32_t a,uint32_t v){*reinterpret_cast<volatile uint32_t *>(m+a)=v;};
+ auto fl=[&](uint32_t dwOff,uint32_t dws){for(uint32_t i=0;i<dws;i+=16)g15Clf(c+dwOff+i);__asm__ volatile("mfence":::"memory");};
+ // forcewake GT (SOFT_SCRATCH e o aviso estao no dominio GT)
+ w(0xA188,0x00010001); uint32_t fw=0; for(int i=0;i<1000 && !((fw=r(0x130044))&1);++i)IODelay(10);
+ const uint32_t dw1a=r(0x19001C),sgE=r(0x190038),sgM=r(0x1900E8);
+ // envio MMIO (intel_guc_send_mmio): devolve o cabecalho da resposta; us = espera
+ auto mmio=[&](const uint32_t *q,uint32_t len,uint32_t &us)->uint32_t {
+  uint32_t h=0; us=0;
+  for(int tries=0;tries<4;++tries) {
+   for(uint32_t i=0;i<len;++i)w(0x190240+4*i,q[i]);
+   (void)r(0x190240+4*(len-1)); w(0x1901F0,1);
+   for(;us<200000;us+=5){h=r(0x190240);if((h>>31) && ((h>>28)&7)!=3)break;IODelay(5);}
+   if(!(h>>31) || ((h>>28)&7)!=5)return h;   // 5 = NO_RESPONSE_RETRY: reenvia
+  }
+  return h;
+ };
+ const uint32_t g=g15Guc70CtbG, dH=g, dG=g+0x800, bH=g+0x1000, bG=g+0x2000;
+ struct {uint16_t key,len;uint32_t v;} cfg[] {{0x0906,2,dG},{0x0905,2,bG},{0x0907,1,0x4000},{0x0903,2,dH},{0x0902,2,bH},{0x0904,1,0x1000}};
+ uint32_t rs[7] {}, us[7] {};
+ bool ok=true;
+ for(int i=0;i<6;++i) {
+  const uint32_t q[4] {0x0508,(static_cast<uint32_t>(cfg[i].key)<<16)|cfg[i].len,cfg[i].v,0};
+  rs[i]=mmio(q,4,us[i]);
+  if(rs[i]!=0xF0000001U){ok=false;break;}   // RESPONSE_SUCCESS, data0 = 1 KLV aceito
+ }
+ if(ok){const uint32_t q[2] {0x4509,1};rs[6]=mmio(q,2,us[6]);ok=rs[6]==0xF0000000U;}
+ // H2G de teste: CT header (fence 0x1234, HXG, 4 dw) + REQUEST 0x509 + KLV 0x1001 len 2 {100, 50}
+ uint32_t hd[3] {},gd[3] {},gm[8] {},t2=0,h2=0,dw1b=0;
+ if(ok) {
+  volatile uint32_t *cmdH=c+0x1000/4;
+  const uint32_t msg[5] {(0x1234U<<16)|4,0x00000509,(0x1001U<<16)|2,100,50};
+  for(int i=0;i<5;++i)cmdH[i]=msg[i];
+  fl(0x1000/4,5); c[1]=5; fl(0,1);   // desc H2G tail = 5
+  w(0x1901F0,1);
+  volatile uint32_t *dG2=c+0x800/4, *cmdG=c+0x2000/4;
+  for(t2=0;t2<1000000;t2+=10){fl(0x800/4,1);if(dG2[1])break;IODelay(10);}
+  fl(0x2000/4,16);
+  for(int i=0;i<8;++i)gm[i]=cmdG[i];
+  h2=dG2[1]; dG2[0]=h2; fl(0x800/4,1);   // consome (head = tail)
+  dw1b=r(0x19001C);
+ }
+ fl(0,1); fl(0x800/4,1);
+ for(int i=0;i<3;++i){hd[i]=c[i];gd[i]=c[0x800/4+i];}
+ // sucesso = cabecalho CT com o nosso fence e HXG da GuC com RESPONSE_SUCCESS (data0 = KLVs aplicados)
+ const bool good=ok && (gm[0]>>16)==0x1234 && (gm[1]>>28)==0xF;
+ uint32_t rec[24] {good,fw,rs[0],rs[1],rs[2],rs[3],rs[4],rs[5],rs[6],hd[0],hd[1],hd[2],gd[0],gd[1],gd[2],gm[0],gm[1],gm[2],gm[3],t2,dw1a,dw1b,sgE,sgM};
+ IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70Ctb",rec,sizeof(rec));
+ snprintf(out,n,"ctb %s blob %08x fwack %x | selfcfg %08x %08x %08x %08x %08x %08x ctl %08x (us %u %u %u %u %u %u %u) | "
+  "descH h %x t %x st %x descG h %x t %x st %x | g2h %08x %08x %08x %08x %08x %08x %08x %08x (us %u) | dw1 %08x->%08x sgE %08x sgM %08x",
+  good?"OK":"FALHOU",g,fw,rs[0],rs[1],rs[2],rs[3],rs[4],rs[5],rs[6],us[0],us[1],us[2],us[3],us[4],us[5],us[6],
+  hd[0],hd[1],hd[2],gd[0],gd[1],gd[2],gm[0],gm[1],gm[2],gm[3],gm[4],gm[5],gm[6],gm[7],t2,dw1a,dw1b,sgE,sgM);
+}
 // Etapa 1 do GuC 70: a Apple ainda fala a interface 33 depois do READY, entao o boot de teste termina aqui com os valores.
 __attribute__((noreturn,noinline)) static void g15Guc70ReadyPanic(uint64_t ret) {
  auto m=g15HangMmio;
  auto r=[&](uint32_t a){return m?*reinterpret_cast<volatile uint32_t *>(m+a):0xDEADBEEFU;};
  const uint32_t s0=r(0xC000);
+ if(g15Guc70CtbVa && !checkKernelArgument("-wex-g15-guc70-noctb")) {   // etapa 2
+  static char cm[900]; g15Guc70CtbTest(cm,sizeof(cm));
+  static char msg2[1200];
+  snprintf(msg2,sizeof(msg2),"G15 GuC70 etapa2: c000=%08x (ukernel %02x) fw %u.%u.%u ads %08x | %s | depois c000=%08x",
+   s0,(s0>>8)&0xFF,(g15Guc70Ver>>16)&0xFF,(g15Guc70Ver>>8)&0xFF,g15Guc70Ver&0xFF,g15Guc70Rec[0],cm,r(0xC000));
+  panic("%s",msg2);
+ }
  IOSleep(500);
  const uint32_t s1=r(0xC000);
  uint32_t sc[9]; for(uint32_t i=0;i<9;++i)sc[i]=r(0xC180+4*i);
@@ -4496,7 +4569,7 @@ static void g15Ads70Build(void *guc,volatile uint8_t *mmio) {
  const uint32_t rcsCtx=14*P, xcsCtx=2*P, skip=P+80*4;
  const uint32_t goldOff=al(sizeof(G15GucAdsBlob70)), goldSz=rcsCtx+3*xcsCtx;
  const uint32_t klvOff=al(goldOff+goldSz), capOff=klvOff+P, privOff=capOff+P, privSz=al(g15Guc70Priv);
- const uint32_t logOff=privOff+privSz, logSz=P+0x10000+0x2000+0x100000, total=logOff+logSz;
+ const uint32_t logOff=privOff+privSz, logSz=P+0x10000+0x2000+0x100000, ctbOff=logOff+logSz, total=ctbOff+0x6000;
  auto buf=g15SmbWithOptions(*reinterpret_cast<void **>(accel+0x150),total,2,0);
  if(!buf){rec[9]=3;return;}
  auto va=reinterpret_cast<uint8_t *>(g15SmbVa(buf)); const uint64_t gva=g15MbGpuVa(buf);
@@ -4538,6 +4611,7 @@ static void g15Ads70Build(void *guc,volatile uint8_t *mmio) {
  b->ads.gt_system_info=base+offsetof(G15GucAdsBlob70,system_info);
  b->ads.private_data=base+privOff;
  g15Guc70LogVa=reinterpret_cast<volatile uint32_t *>(va+logOff);
+ g15Guc70CtbVa=reinterpret_cast<volatile uint32_t *>(va+ctbOff); g15Guc70CtbG=base+ctbOff;   // etapa 2: CTB 70 (24K)
  // DEVID = (device << 16) | revisao, do IOPCIDevice
  uint32_t devid=0xA78B0000U;
  if(auto pci=OSDynamicCast(IOPCIDevice,reinterpret_cast<IOService *>(accel)->getProvider()))
