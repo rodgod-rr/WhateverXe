@@ -4788,6 +4788,36 @@ static bool g15E5CtxIdle(void *,uint32_t) {++g15E4St[26];return g15E5Idle();}
 // Vigia da etapa 4 (a cada 10 s depois dos 25 s): publica G15Guc70E4 e panica com o estado se o 1o envio nao veio,
 // se o envio parou com trabalho pendente no RCS por 30 s, ou se o WindowServer nao subiu em ~3 min.
 static uintptr_t g15E4ProcName {};
+// Etapa 6 v5: governador de frequencia proprio no modo GuC 70. A Apple nao chama o pmNotify no modo firmware (v4: 0
+// janelas), entao a GT ficava em RPn (300 MHz). A cada 20 ms: g15GovPick (ocupacao pelo RC6, o mesmo do host) e, se mudou,
+// GEN6_RPNSWREQ 0xA008 = f<<23 (unidades de 16,67 MHz) com forcewake GT num bit proprio (5). Desligar: debug.g15gtgov=0
+// (para de pedir) ou -wex-g15-guc70-norps. Registro G15Guc70Rps = {pedidos, ultimo pedido, RPSTAT, caps}.
+static thread_call_t g15E6RpsCall {};
+static uint32_t g15E6Rps[4] {};
+static void g15E6RpsFire(thread_call_param_t,thread_call_param_t) {
+ auto m=g15HangMmio;
+ if(m && g15GtGov) {
+  auto r=[&](uint32_t a){return *reinterpret_cast<volatile uint32_t *>(m+a);};
+  const uint32_t caps=r(0x145998), f=g15GovPick(m,caps);
+  if(f) {
+   const uint32_t enc=(f*3)<<23;
+   if(enc!=g15E6Rps[1]) {
+    *reinterpret_cast<volatile uint32_t *>(m+0xA188)=0x00200020;
+    for(int i=0;i<500 && !(r(0x130044)&0x20);++i)IODelay(10);
+    *reinterpret_cast<volatile uint32_t *>(m+0xA008)=enc; (void)r(0xA008);
+    *reinterpret_cast<volatile uint32_t *>(m+0xA188)=0x00200000;
+    g15E6Rps[1]=enc; ++g15E6Rps[0];
+   }
+  }
+  g15E6Rps[2]=r(0xA01C); g15E6Rps[3]=caps;
+ }
+ uint64_t dl; clock_interval_to_deadline(20,kMillisecondScale,&dl); thread_call_enter_delayed(g15E6RpsCall,dl);
+}
+static void g15E6RpsStart() {
+ if(g15E6RpsCall || checkKernelArgument("-wex-g15-guc70-norps"))return;
+ g15E6RpsCall=thread_call_allocate(g15E6RpsFire,nullptr);
+ if(g15E6RpsCall){uint64_t dl;clock_interval_to_deadline(20,kMillisecondScale,&dl);thread_call_enter_delayed(g15E6RpsCall,dl);}
+}
 // Etapa 6: leitura dos WAs de motor/contexto a cada volta da vigia, com forcewake RENDER num bit proprio (5).
 // G15Guc70E6Wa = {0x20A0, 0x20E0, 0x20EC, 0xE4F4, 0xE48C, 0xE18C, 0x7018, 0x7300, 0x7304, 0xB004, 0xB020, 0xFDC,
 // amostras, amostras com algum bit faltando, mascara dos que ja faltaram (bit i = registrador i), ack}
@@ -4821,6 +4851,8 @@ static bool g15E4Tick() {
   if(g15Ct70Rx[1]!=before)++s[31];
  }
  if(!checkKernelArgument("-wex-g15-guc70-nowaread"))g15E6Tick(m);
+ g15E6RpsStart();
+ IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70Rps",g15E6Rps,sizeof(g15E6Rps));
  s[23]=static_cast<uint32_t>(g15E5PendOn); s[27]=r(0x190038); s[28]=r(0x1900E8); s[29]=r(0x130044); s[30]=r(0xA188);
  IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70E4St",s,sizeof(g15E4St));
  IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70E4Ev",g15E4Ev,sizeof(g15E4Ev));
