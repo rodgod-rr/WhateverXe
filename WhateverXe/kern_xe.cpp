@@ -4319,6 +4319,7 @@ static void g15Guc70CtbTest(char *out,size_t n) {
 static bool g15Guc70E3 {};
 static uint32_t g15Ct70Tail {}, g15Ct70Head {}, g15Ct70Fence {0x100};
 static uint32_t g15Ct70Up_[10] {};             // ok, fwack, selfcfg x6, ctl, us total
+static uint32_t g15Ct70Sem {};                 // GEN12_GUC_SEM_INTR_ENABLES lido de volta (etapa 5 v3)
 static uint32_t g15Ct70Ev[8][3] {}, g15Ct70EvN {};   // eventos G2H vistos (hxg0, dw1, dw2)
 static uint32_t g15E3Act[12][2] {}, g15E3ActN {};      // acoes 33 da Apple engolidas pelo stub
 static uint32_t g15E3Seen[4] {};                       // regctb, acoes, submits, -
@@ -4378,6 +4379,15 @@ static bool g15Ct70Up() {
  }
  if(ok){const uint32_t q[2] {0x4509,1};u[8]=g15GucMmioSend(q,2,us);tot+=us;ok=u[8]==0xF0000000U;}
  u[9]=tot; u[0]=ok;
+ // Etapa 5 v3 (29/11, panic 12:27: RCS parado em MI_SEMAPHORE_WAIT, IPEHR 0e009002, sob carga): como o
+ // guc_route_semaphores do i915 (intel_guc_submission_enable, Gen12+), as interrupcoes de espera em semaforo vao ao GuC
+ // (GEN12_GUC_SEM_INTR_ENABLES 0xC71C = ROUTE_TO_GUC | ENABLE_ALL), que tira do motor o contexto bloqueado e agenda os
+ // outros. Sem isso o contexto que espera segura o motor. -wex-g15-guc70-nosem desliga.
+ if(ok && !checkKernelArgument("-wex-g15-guc70-nosem")) {
+  *reinterpret_cast<volatile uint32_t *>(m+0xC71C)=0x800000FFU;
+  g15Ct70Sem=r(0xC71C);
+ }
+ IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70Sem",g15Ct70Sem,32);
  if(!fwKeep)*reinterpret_cast<volatile uint32_t *>(m+0xA188)=fwBit<<16;   // solta o forcewake
  IORegistryEntry::getRegistryRoot()->setProperty("G15Ct70Up",u,sizeof(g15Ct70Up_));
  return ok;
@@ -4592,13 +4602,15 @@ static int g15E4State(char *out,size_t n) {
   "cls %x | lrc h %x t %x st %x ctl %x | ev %u mdone %u ddone %u reset %u engfail %u outros %u (%08x %08x) | usmax %u | "
   "rcs h %x t %x st %x ctl %x els %08x %08x | bcs h %x t %x vcs h %x t %x vecs h %x t %x | descH h %x t %x st %x descG h %x t %x st %x | "
   "apple33 n %u ult %x:%x | ws %u vig %u | c000 %08x | e5 irq %u fast %u pend %d idle %u/%u ctx %u sg %08x/%08x "
-  "rx %u/%u semdono %u st %x lote %u | log %u crash %u (%08x) mdone on %u off %u reset id %x engfail %x:%x",
+  "rx %u/%u semdono %u st %x lote %u | log %u crash %u (%08x) mdone on %u off %u reset id %x engfail %x:%x | "
+  "sem %08x/%08x ccid rcs %08x bcs %08x | ipehr rcs %08x bcs %08x | fw %08x",
   s[0],s[1],s[2],s[3],s[4],s[5],s[6],s[7],s[8],s[14],s[9],s[10],s[11],s[12],s[20],s[19],l[0],l[1],l[2],l[3],
   e[0],e[1],e[2],e[3],e[4],e[5],e[6],e[7],s[13],
   r(0x2034),r(0x2030),r(0x2038),r(0x203C),r(0x2234),r(0x2238),r(0x22034),r(0x22030),r(0x1C0034),r(0x1C0030),r(0x1C8034),r(0x1C8030),
   hH,hT,hS,gH,gT,gS,g15E3ActN,g15E3ActN?a[(g15E3ActN-1)%12][0]:0,g15E3ActN?a[(g15E3ActN-1)%12][1]:0,s[15],s[16],r(0xC000),
   s[21],s[22],static_cast<int>(g15E5PendOn),s[24],s[25],s[26],r(0x190038),r(0x1900E8),
-  g15Ct70Rx[0],g15Ct70Rx[1],g15Ct70Rx[2],g15Ct70Rx[3],g15Ct70Rx[4],e[8],e[9],e[15],e[13],e[14],e[10],e[11],e[12]);
+  g15Ct70Rx[0],g15Ct70Rx[1],g15Ct70Rx[2],g15Ct70Rx[3],g15Ct70Rx[4],e[8],e[9],e[15],e[13],e[14],e[10],e[11],e[12],
+  g15Ct70Sem,r(0xC71C),r(0x2180),r(0x22180),r(0x2068),r(0x22068),r(0x130044));
 }
 __attribute__((noreturn,noinline)) static void g15E4Panic(const char *what,uint32_t v0,uint32_t v1,uint32_t v2) {
  static char msg[2200];
@@ -5195,6 +5207,9 @@ static uint64_t g15EvtTimeoutWrap(void *self,uint64_t idx,uint64_t c,uint64_t d,
   uint32_t rec[30] {static_cast<uint32_t>(idx),guc,dw0};
   for(int i=0;i<3;++i)for(int j=0;j<9;++j)rec[3+i*9+j]=v[i][j];
   IORegistryEntry::getRegistryRoot()->setProperty("G15GucHang",rec,sizeof(rec));
+  // GuC 70 (etapa 5 v3): mesmo panic, mas com o estado do envio 70 (contadores, G2H, CTB, semaforos, CCID)
+  if(g15Guc70E4 && !checkKernelArgument("-wex-g15-sched4-hangok"))
+   g15E4Panic("GuC hang (timeout de stamp; idx, RCS ipehr, RCS acthd)",static_cast<uint32_t>(idx),v[0][3],v[0][2]);
   if(!checkKernelArgument("-wex-g15-sched4-hangok"))
    panic("G15 GuC hang idx=%u guc=%08x dw0=%08x dw1=%08x | RCS h=%x t=%x acthd=%x ipehr=%08x idone=%08x bb=%x mi=%x els=%08x:%08x"
     " | BCS h=%x t=%x acthd=%x ipehr=%08x idone=%08x bb=%x mi=%x els=%08x:%08x | VCS h=%x t=%x acthd=%x ipehr=%08x idone=%08x"
