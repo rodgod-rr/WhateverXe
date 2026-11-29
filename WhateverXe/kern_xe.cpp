@@ -4755,6 +4755,27 @@ static bool g15E4Tick() {
  if(s[0]==s[17] && pend)++s[18]; else s[18]=0;
  s[17]=s[0];
  if(s[18]>=3)g15E4Panic("vigia: envio parado com RCS pendente 30s",s[18],r(0x2034),r(0x2030));
+ // Etapa 5 v2 (29/11: 1 trava sem panic no desktop ao abrir um app pesado): a vigia passa a pegar GPU parada com o
+ // sistema vivo. (a) cada anel com trabalho pendente e head parado por 30 s; (b) reset/falha de motor/crash do GuC
+ // (sem recuperacao ate a etapa 7, o desktop congela: melhor panicar com o estado); (c) GuC fora do READY ou status de
+ // CTB com erro. -wex-g15-guc70-vigiafraca volta a vigia da etapa 4.
+ static int fraca=-1; if(fraca<0)fraca=checkKernelArgument("-wex-g15-guc70-vigiafraca")?1:0;
+ if(!fraca) {
+  static const uint32_t rb[4] {0x2000,0x22000,0x1C0000,0x1C8000};
+  static uint32_t lastH[4] {}, still[4] {};
+  for(int i=0;i<4;++i) {
+   const uint32_t h=r(rb[i]+0x34)&0x1FFFFC, t=r(rb[i]+0x30)&0x1FFFF8;
+   if(h!=t && h==lastH[i])++still[i]; else still[i]=0;
+   lastH[i]=h;
+   if(still[i]>=3)g15E4Panic("vigia: anel parado 30s com trabalho (anel, head, tail)",static_cast<uint32_t>(i),h,t);
+  }
+  auto &e=g15E4Ev;
+  if(e[3] || e[4] || e[9])g15E4Panic("vigia: G2H de reset/falha de motor/crash (reset, engfail, crash)",e[3],e[4],e[9]);
+  const uint32_t gs=r(0xC000);
+  if(gs && gs!=0xFFFFFFFFU && ((gs>>8)&0xFF)!=0xF0)g15E4Panic("vigia: GuC saiu do READY (c000)",gs,0,0);
+  if(auto c=g15Guc70CtbVa){g15Clf(c);g15Clf(c+0x800/4);__asm__ volatile("mfence":::"memory");
+   if(c[2] || c[0x202])g15E4Panic("vigia: status de CTB com erro (H2G, G2H)",c[2],c[0x202],0);}
+ }
  if(!s[15] && s[16]>=16)g15E4Panic("vigia: sem WindowServer em ~3 min",s[16],0,0);
  return true;
 }
