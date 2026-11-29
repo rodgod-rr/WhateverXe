@@ -4175,6 +4175,7 @@ __attribute__((noinline)) static void g15PcBoot(KernelPatcher &patcher,size_t in
 // o estado da GT; se o GuC estiver vivo, reseta o dominio do GuC (GDRST 0x941C bit 3, como o i915 intel_reset_guc).
 // Registro G15GucBoot = {estado (1 lido, 2 resetado, 3 sem MMIO, 4 sem forcewake), c000 antes, c340, c050, 0x190010,
 // RCS head, BCS head, gdrst depois, c000 depois, ack fw}. -wex-g15-gucsan-off so le. Roda em qualquer modo.
+static uint32_t g15GucBootRec[10] {};
 static void g15GucBootSanitize(IOPCIDevice *pci) {
  uint32_t rec[10] {};
  IOMemoryMap *map=nullptr;
@@ -4202,6 +4203,8 @@ static void g15GucBootSanitize(IOPCIDevice *pci) {
  IORegistryEntry::getRegistryRoot()->setProperty("G15GucBoot",rec,sizeof(rec));
  SYSLOG("igfx","G15 GuC no boot: estado %u c000=%08x (ukernel %02x) c340=%08x c050=%08x irq=%08x rcs=%x bcs=%x | gdrst=%08x c000 depois=%08x fw=%u",
   rec[0],rec[1],(rec[1]>>8)&0xFF,rec[2],rec[3],rec[4],rec[5],rec[6],rec[7],rec[8],rec[9]);
+ memcpy(g15GucBootRec,rec,sizeof(rec));
+ if(checkKernelArgument("-wex-g15-sched4") && !checkKernelArgument("-disablegfxfirmware"))IOSleep(4000); // tempo da foto
 }
 
 // G15 (28/11): no teste do escalonador 4 (-wex-g15-sched4, sem -disablegfxfirmware) os ganchos de DISPLAY do WEX
@@ -4250,11 +4253,12 @@ __attribute__((noreturn,noinline)) static void g15Guc70ReadyPanic(uint64_t ret) 
  static char msg[1400];
  snprintf(msg,sizeof(msg),"G15 GuC70 etapa1: load=%x c000=%08x (ukernel %02x) +500ms c000=%08x (ukernel %02x) | fw %u.%u.%u dma %x priv %x | "
   "scratch0-8 %08x %08x %08x %08x %08x %08x %08x %08x %08x | c050=%08x c340=%08x | ads %08x sz %x log %08x priv@%x devid %08x "
-  "fuse %08x vd %x ve %x dbs %08x | estado %x | logst %08x %08x %08x %08x %08x %08x %08x %08x",
+  "fuse %08x vd %x ve %x dbs %08x | estado %x | logst %08x %08x %08x %08x %08x %08x %08x %08x | boot: est %u c000 %08x c340 %08x gdrst %08x depois %08x",
   static_cast<uint32_t>(ret),s0,(s0>>8)&0xFF,s1,(s1>>8)&0xFF,(g15Guc70Ver>>16)&0xFF,(g15Guc70Ver>>8)&0xFF,g15Guc70Ver&0xFF,g15Guc70Dma,g15Guc70Priv,
   sc[0],sc[1],sc[2],sc[3],sc[4],sc[5],sc[6],sc[7],sc[8],r(0xC050),r(0xC340),
   g15Guc70Rec[0],g15Guc70Rec[1],g15Guc70Rec[2],g15Guc70Rec[3],g15Guc70Rec[4],g15Guc70Rec[5],g15Guc70Rec[6],g15Guc70Rec[7],
-  g15Guc70Rec[8],g15Guc70Rec[9],lg[0],lg[1],lg[2],lg[3],lg[4],lg[5],lg[6],lg[7]);
+  g15Guc70Rec[8],g15Guc70Rec[9],lg[0],lg[1],lg[2],lg[3],lg[4],lg[5],lg[6],lg[7],
+  g15GucBootRec[0],g15GucBootRec[1],g15GucBootRec[2],g15GucBootRec[7],g15GucBootRec[8]);
  panic("%s",msg);
 }
 __attribute__((noreturn,noinline)) static void g15Guc70ReadyPanicNow() { g15Guc70ReadyPanic(1); }
