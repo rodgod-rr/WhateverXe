@@ -5637,6 +5637,21 @@ static bool g15E7ClassPending(uint32_t gc) {
  IOLockUnlock(g15E4Lock);
  return pend;
 }
+// v7: algum contexto vivo dono do stamp idx com trabalho pendente? Dono = canal do contexto (hc+0xb8), indice do stamp
+// em canal+0x20 (o mesmo que o eventTimeout da Apple compara). Sem a trava: true.
+static bool g15E7IdxPending(uint32_t idx) {
+ if(!g15E4Lock || !IOLockTryLock(g15E4Lock))return true;
+ bool pend=false;
+ for(uint32_t i=0;i<g15E4TabN && !pend;++i) {
+  auto &e=g15E4Tab[i]; if(!e.st || !e.cpu || !g15E7Alive(&e))continue;
+  auto ch=*reinterpret_cast<uint8_t *const *>(reinterpret_cast<const uint8_t *>(e.hc)+0xb8);
+  if(!ch || *reinterpret_cast<const uint32_t *>(ch+0x20)!=idx)continue;
+  g15E7Flush(e.cpu+0x1000/4,0x40);
+  pend=(e.cpu[0x1014/4]&0x1FFFFC)!=(e.cpu[0x101C/4]&0x1FFFF8);
+ }
+ IOLockUnlock(g15E4Lock);
+ return pend;
+}
 // Stamp orfao (o produtor morreu e nenhuma LRC da classe tem trabalho): conclui como o stampban do host (27/11):
 // slot = enviado, sfence, IntelAccelerator::signalStampUpdate. IOAccelEventMachineFast2 487.4.4: enviado = *(em+0xFC+idx*24),
 // slot = (*(em+0x28))[idx]. Tambem solta os MI_SEMAPHORE_WAIT da GPU que leem esse slot.
@@ -5895,10 +5910,12 @@ static uint64_t g15EvtTimeoutWrap(void *self,uint64_t idx,uint64_t c,uint64_t d,
      static const uint8_t cls[6] {0,4,3,1,5,2}; if(ty<6)gc=cls[ty];
     }
    }
-   if(cnt[i]==2 && gc<4 && !g15E7Busy){++g15E7[32];__atomic_or_fetch(&g15E7KickCls,1U<<gc,__ATOMIC_RELAXED);g15E7Kick(0,6);}
+   // v7 (R1 17:11: CAT 0 e morrendo 0 com a v6, mas o laco de semaforos seguiu): o chute pega todas as classes (o BCS e o
+   // VCS esperam stamps do RCS) e o stamp e orfao quando nenhum contexto vivo DONO dele (canal+0x20) tem trabalho
+   if(cnt[i]==2 && !g15E7Busy){++g15E7[32];__atomic_or_fetch(&g15E7KickCls,0xFU,__ATOMIC_RELAXED);g15E7Kick(0,6);}
    else if(cnt[i]>=3 && !g15E7Busy) {
-    cnt[i]=0;
-    if(!(gc<4 && !g15E7ClassPending(gc) && g15E7StampDone(self,i)))
+    cnt[i]=0; (void)gc;
+    if(!(!g15E7IdxPending(i) && g15E7StampDone(self,i)))
      {__atomic_or_fetch(&g15E7Want,0x10U,__ATOMIC_RELAXED);g15E7Kick(0,3);}
    }
    return reinterpret_cast<uint64_t(*)(void *,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t)>(g15EvtTimeoutOrg)(self,idx,c,d,e,f);
