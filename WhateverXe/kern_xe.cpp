@@ -4207,13 +4207,16 @@ __attribute__((noreturn,noinline)) static void g15Guc70ReadyPanic(uint64_t ret) 
  const uint32_t s1=r(0xC000);
  uint32_t sc[9]; for(uint32_t i=0;i<9;++i)sc[i]=r(0xC180+4*i);
  uint32_t lg[8] {}; if(g15Guc70LogVa)for(int i=0;i<8;++i)lg[i]=g15Guc70LogVa[i];
- panic("G15 GuC70 etapa1: load=%llx c000=%08x (ukernel %02x) +500ms c000=%08x (ukernel %02x) | fw %u.%u.%u dma %x priv %x | "
+ // v4: formatado antes (no boot 3 a mensagem do panic saiu com os argumentos embaralhados)
+ static char msg[1400];
+ snprintf(msg,sizeof(msg),"G15 GuC70 etapa1: load=%x c000=%08x (ukernel %02x) +500ms c000=%08x (ukernel %02x) | fw %u.%u.%u dma %x priv %x | "
   "scratch0-8 %08x %08x %08x %08x %08x %08x %08x %08x %08x | c050=%08x c340=%08x | ads %08x sz %x log %08x priv@%x devid %08x "
   "fuse %08x vd %x ve %x dbs %08x | estado %x | logst %08x %08x %08x %08x %08x %08x %08x %08x",
-  ret,s0,(s0>>8)&0xFF,s1,(s1>>8)&0xFF,(g15Guc70Ver>>16)&0xFF,(g15Guc70Ver>>8)&0xFF,g15Guc70Ver&0xFF,g15Guc70Dma,g15Guc70Priv,
+  static_cast<uint32_t>(ret),s0,(s0>>8)&0xFF,s1,(s1>>8)&0xFF,(g15Guc70Ver>>16)&0xFF,(g15Guc70Ver>>8)&0xFF,g15Guc70Ver&0xFF,g15Guc70Dma,g15Guc70Priv,
   sc[0],sc[1],sc[2],sc[3],sc[4],sc[5],sc[6],sc[7],sc[8],r(0xC050),r(0xC340),
   g15Guc70Rec[0],g15Guc70Rec[1],g15Guc70Rec[2],g15Guc70Rec[3],g15Guc70Rec[4],g15Guc70Rec[5],g15Guc70Rec[6],g15Guc70Rec[7],
   g15Guc70Rec[8],g15Guc70Rec[9],lg[0],lg[1],lg[2],lg[3],lg[4],lg[5],lg[6],lg[7]);
+ panic("%s",msg);
 }
 __attribute__((noreturn,noinline)) static void g15Guc70ReadyPanicNow() { g15Guc70ReadyPanic(1); }
 // v3 (29/11): o boot 2 travou depois do ADS sem nenhum dos dois panics. Vigia: 25 s depois do ADS (a espera da carga
