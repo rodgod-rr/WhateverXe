@@ -435,6 +435,9 @@ static bool tglAlderLakeNGoldenRestore(void *context);
 static void adlnCaptureOwnedGolden(void *context);
 uint32_t tglCPSCounts[17] {}; // attempts, failures, GGTT, pointer, RCS, samples,
                            // bit set/unset, last7304, last21C0, ptr match/mismatch
+// G15 GuC 70 (etapa 6): modo 70 ligado e estado da etapa 6 (regset, 0x20E0, politica global), usados no batch abaixo.
+static bool g15Guc70On {};
+static uint32_t g15E6[12] {};
 // G15 (21/11): workarounds de contexto no batch acima. g15CtxWaStat = {pares no LRI, amostras com o ponteiro do batch no
 // contexto residente, dessas com 0xE18C b15 ligado, ultimo 0xE18C, ultimo 0x7018, ultimo 0x7300, amostras sem o ponteiro}.
 static uint32_t g15CtxWaPairs;
@@ -485,7 +488,12 @@ static bool tglCPSPrepare(void *owner) {
  //   HIZ_CHICKEN           0x7018 masked bit 13 (HZ_DEPTH_TEST_LE_GE_OPT_DISABLE) Wa_1806527549
  //   COMMON_SLICE_CHICKEN4 0x7300 masked bit 6  (DISABLE_TDC_LOAD_BALANCING_CALC) Wa_1606376872
  // -wex-g15-ctxwa-off tira os 3; -wex-g15-ctxwa-e18c deixa so o 0xE18C. Leitura: "G15CtxWaLive" e linha G15-ctxwa do hang log.
- uint32_t batch[16] {0,0,0x7304,0x02000200,0x6604,0xE0040000,0xE4F4,0x40004000};unsigned nb=8;
+ uint32_t batch[20] {0,0,0x7304,0x02000200,0x6604,0xE0040000,0xE4F4,0x40004000};unsigned nb=8;
+ // G15 GuC 70 etapa 6: FF_SLICE_CS_CHICKEN1 0x20E0 masked bit 14 (GEN9_FFSC_PERCTX_PREEMPT_CTRL,
+ // WaEnablePreemptionGranularityControlByUMD, i915 rcs_engine_wa_init Gen9+). Registrador de contexto: a escrita MMIO se
+ // perde, entao vai no batch. So no modo GuC 70 (com o GuC fatiando o tempo a granularidade por contexto conta).
+ // -wex-g15-guc70-noffsc tira.
+ if(g15Guc70On && !checkKernelArgument("-wex-g15-guc70-noffsc")){batch[nb++]=0x20E0;batch[nb++]=0x40004000;g15E6[7]=1;}
  if(!checkKernelArgument("-wex-g15-ctxwa-off")) {
   batch[nb++]=0xE18C;batch[nb++]=0x80008000;
   if(!checkKernelArgument("-wex-g15-ctxwa-e18c")) {
@@ -4228,7 +4236,7 @@ static bool g15DisplayFwGate() {
 // Nesse ponto rax = MMIO+0xC000 (GUC_STATUS) nos dois caminhos que levam ao panic. A funcao le os registradores e
 // panica com eles; nao ha retorno nem queda para o host (a v1 dependia de uma rota da funcao e travou sem panic).
 // G15 GuC 70 (etapa 1, docs/GUC70-PLANO.md): estado da troca/ADS 70, preenchido por g15Guc70Swap e g15Ads70Build.
-static bool g15Guc70On {};
+// g15Guc70On: definido no topo (etapa 6, batch de contexto)
 static uint32_t g15Guc70Ver {}, g15Guc70Dma {}, g15Guc70Priv {};
 static uint32_t g15Guc70Rec[16] {};   // G15GucAds70: ads ggtt, tamanho, log ggtt, priv off, devid, fusivel, vd, ve, dbs, estado, prm[0..5]
 static volatile uint32_t *g15Guc70LogVa {};   // 1a pagina do log do GuC (estados dos buffers)
@@ -4354,6 +4362,7 @@ static uint32_t g15GucMmioSend(const uint32_t *q,uint32_t len,uint32_t &us) {
  }
  return h;
 }
+static uint32_t g15Ct70Send(const uint32_t *a,uint32_t n,uint32_t *resp,uint32_t &us);
 // Sobe o CTB 70 (mesma sequencia da etapa 2): SELF_CFG G2H/H2G por MMIO e CONTROL_CTB enable. Zera os descritores.
 static bool g15Ct70Up() {
  auto m=g15HangMmio; auto c=g15Guc70CtbVa; auto &u=g15Ct70Up_;
@@ -4390,6 +4399,14 @@ static bool g15Ct70Up() {
  IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70Sem",g15Ct70Sem,32);
  if(!fwKeep)*reinterpret_cast<volatile uint32_t *>(m+0xA188)=fwBit<<16;   // solta o forcewake
  IORegistryEntry::getRegistryRoot()->setProperty("G15Ct70Up",u,sizeof(g15Ct70Up_));
+ // Etapa 6: politica global de agendamento como o i915 (guc_init_global_schedule_policy, submissao 1.1+):
+ // UPDATE_SCHEDULING_POLICIES_KLV com RENDER_COMPUTE_YIELD {100 ms, 50 %}. Resposta esperada: sucesso com data0 = 1 KLV
+ // (0xF0000001); so registra. -wex-g15-guc70-nopolicy nao manda.
+ if(ok && !checkKernelArgument("-wex-g15-guc70-nopolicy")) {
+  const uint32_t a[4] {0x0509,(0x1001U<<16)|2,100,50}; uint32_t resp[4] {},us2=0;
+  g15E6[8]=g15Ct70Send(a,4,resp,us2); g15E6[9]=us2;
+  IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70E6",g15E6,sizeof(g15E6));
+ }
  return ok;
 }
 // Etapa 5: flush so das linhas do anel usadas (antes: o buffer inteiro a cada volta da espera = 320 clflush/10 us).
@@ -4744,6 +4761,24 @@ static bool g15E5CtxIdle(void *,uint32_t) {++g15E4St[26];return g15E5Idle();}
 // Vigia da etapa 4 (a cada 10 s depois dos 25 s): publica G15Guc70E4 e panica com o estado se o 1o envio nao veio,
 // se o envio parou com trabalho pendente no RCS por 30 s, ou se o WindowServer nao subiu em ~3 min.
 static uintptr_t g15E4ProcName {};
+// Etapa 6: leitura dos WAs de motor/contexto a cada volta da vigia, com forcewake RENDER num bit proprio (5).
+// G15Guc70E6Wa = {0x20A0, 0x20E0, 0x20EC, 0xE4F4, 0xE48C, 0xE18C, 0x7018, 0x7300, 0x7304, 0xB004, 0xB020, 0xFDC,
+// amostras, amostras com algum bit faltando, mascara dos que ja faltaram (bit i = registrador i), ack}
+static uint32_t g15E6Wa[16] {};
+static void g15E6Tick(volatile uint8_t *m) {
+ if(!m)return;
+ auto r=[&](uint32_t a){return *reinterpret_cast<volatile uint32_t *>(m+a);};
+ *reinterpret_cast<volatile uint32_t *>(m+0xA278)=0x00200020;
+ uint32_t ack=0; for(int i=0;i<500 && !((ack=r(0xD84))&0x20);++i)IODelay(10);
+ static const uint32_t regs[12] {0x20A0,0x20E0,0x20EC,0xE4F4,0xE48C,0xE18C,0x7018,0x7300,0x7304,0xB004,0xB020,0xFDC};
+ const uint32_t need[12] {1U<<19,g15E6[7]?(1U<<14):0,1U<<1,(1U<<8)|(1U<<14),1U<<9,1U<<15,1U<<13,1U<<6,1U<<9,0,0,0};
+ bool bad=false;
+ for(int i=0;i<12;++i){const uint32_t v=r(regs[i]);g15E6Wa[i]=v;if((v&need[i])!=need[i]){bad=true;g15E6Wa[14]|=1U<<i;}}
+ *reinterpret_cast<volatile uint32_t *>(m+0xA278)=0x00200000;
+ ++g15E6Wa[12]; if(bad)++g15E6Wa[13]; g15E6Wa[15]=ack;
+ IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70E6Wa",g15E6Wa,sizeof(g15E6Wa));
+ IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70E6",g15E6,sizeof(g15E6));
+}
 static bool g15E4Tick() {
  auto &s=g15E4St; ++s[16];
  auto m=g15HangMmio;
@@ -4758,6 +4793,7 @@ static bool g15E4Tick() {
   const uint32_t before=g15Ct70Rx[1]; uint32_t dummy[4],rn=0; g15Ct70Recv(0x10000,dummy,rn);
   if(g15Ct70Rx[1]!=before)++s[31];
  }
+ if(!checkKernelArgument("-wex-g15-guc70-nowaread"))g15E6Tick(m);
  s[23]=static_cast<uint32_t>(g15E5PendOn); s[27]=r(0x190038); s[28]=r(0x1900E8); s[29]=r(0x130044); s[30]=r(0xA188);
  IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70E4St",s,sizeof(g15E4St));
  IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70E4Ev",g15E4Ev,sizeof(g15E4Ev));
@@ -5103,6 +5139,36 @@ static uint64_t (*g15SmbVa)(const void *buf) {};
 static uint64_t (*g15MbGpuVa)(const void *buf) {};
 static void (*g15AccelTransferOwn)(void *accel,const void *buf,int dir) {};
 static void *g15Ads70Buf {};
+// Etapa 6 do GuC 70: lista de save/restore de MMIO por motor no ADS (i915 guc_mmio_regset_init / guc_mmio_reg_state_init).
+// O GuC le esses registradores antes de um reset de motor e os devolve depois (value fica 0, como no i915). Por motor:
+// RING_MODE (masked), HWS_PGA, IMR; lista de WAs do motor no ADL-S/RPL-S (engine_fake_wa_init: RING_CMD_CCTL; RCS:
+// CS_DEBUG_MODE1 0x20EC, FF_THREAD_MODE 0x20A0, FF_SLICE_CS_CHICKEN1 0x20E0, ROW_CHICKEN2 0xE4F4, SAMPLER_MODE 0xE18C,
+// ROW_CHICKEN4 0xE48C, GARBCNTL 0xB004), todas na forma MCR (steering padrao = fatia 0, 1a DSS ligada de 0x913C, como o
+// __add_mcr_wa do i915); os 12 FORCE_TO_NONPRIV; LNCFCMOCS 0xB020..0xB09C sem steering (Gen12.0 nao e MCR ali); EU_PERF_CNTL0-6
+// (MCR). Lista ordenada por offset, como o i915. -wex-g15-guc70-noregset deixa os regsets vazios (etapas 1-5).
+struct G15GucMmioReg70 {uint32_t offset, value, flags, mask;} __attribute__((packed));
+// 0 total, 1 RCS, 2 BCS, 3 VCS, 4 VECS, 5 flags de steering, 6 0x913C, 7 0x20E0 no batch de contexto, 8 resposta da politica
+// global (UPDATE_SCHEDULING_POLICIES_KLV), 9 us da resposta, 10 ligado (regset), 11 - | g15E6: definido no topo
+static uint32_t g15E6Regset(G15GucMmioReg70 *out,uint32_t base,bool rcs,uint32_t steer) {
+ G15GucMmioReg70 t[80]; uint32_t n=0;
+ auto add=[&](uint32_t off,bool masked,bool mcr) {
+  for(uint32_t i=0;i<n;++i)if(t[i].offset==off)return;
+  if(n<80)t[n++]={off,0,(masked?1U:0U)|(mcr?steer:0U),0};
+ };
+ add(base+0x29C,true,false); add(base+0x80,false,false); add(base+0xA8,false,false);
+ add(base+0xC4,true,true);                                   // RING_CMD_CCTL (engine_fake_wa_init, Gen12+)
+ if(rcs) {
+  add(0x20EC,true,true); add(0xE4F4,true,true); add(0x20A0,false,true); add(0xE18C,true,true);
+  add(0xE48C,true,true); add(0x20E0,true,true); add(0xB004,false,true);
+ }
+ for(uint32_t i=0;i<12;++i)add(base+0x4D0+4*i,false,false); // RING_FORCE_TO_NONPRIV
+ for(uint32_t i=0;i<32;++i)add(0xB020+4*i,false,false);     // GEN9_LNCFCMOCS
+ static const uint32_t eu[7] {0xE458,0xE558,0xE658,0xE758,0xE45C,0xE55C,0xE65C};
+ for(auto a:eu)add(a,false,true);
+ for(uint32_t i=1;i<n;++i){auto v=t[i];uint32_t j=i;while(j && t[j-1].offset>v.offset){t[j]=t[j-1];--j;}t[j]=v;}
+ for(uint32_t i=0;i<n;++i)out[i]=t[i];
+ return n;
+}
 // Monta o ADS 70 e grava os 6 parametros de boot (layout 70: LOG, WA, FEATURE, DEBUG, ADS, DEVID) em this+0x8C, que o
 // loadGuCBinary copia para SOFT_SCRATCH(1..6). Estado em g15Guc70Rec[9]: 1 ok, 2 sem funcoes, 3 sem buffer, 4 endereco.
 static void g15Ads70Build(void *guc,volatile uint8_t *mmio) {
@@ -5114,7 +5180,7 @@ static void g15Ads70Build(void *guc,volatile uint8_t *mmio) {
  // tamanhos de contexto do Gen12 (i915 intel_engine_context_size): RCS 14 paginas, demais 2; LRC_SKIP = PPHWSP + 80 dw
  const uint32_t rcsCtx=14*P, xcsCtx=2*P, skip=P+80*4;
  const uint32_t goldOff=al(sizeof(G15GucAdsBlob70)), goldSz=rcsCtx+3*xcsCtx;
- const uint32_t klvOff=al(goldOff+goldSz), capOff=klvOff+P, privOff=capOff+P, privSz=al(g15Guc70Priv);
+ const uint32_t klvOff=al(goldOff+goldSz), regOff=klvOff+P, capOff=regOff+2*P, privOff=capOff+P, privSz=al(g15Guc70Priv);
  const uint32_t logOff=privOff+privSz, logSz=P+0x10000+0x2000+0x100000, ctbOff=logOff+logSz, total=ctbOff+0x6000;
  auto buf=g15SmbWithOptions(*reinterpret_cast<void **>(accel+0x150),total,2,0);
  if(!buf){rec[9]=3;return;}
@@ -5153,6 +5219,24 @@ static void g15Ads70Build(void *guc,volatile uint8_t *mmio) {
  // capture: tudo aponta para a pagina nula (cabecalho com 0 descritores)
  const uint32_t nul=base+capOff;
  for(int i=0;i<2;++i){for(int j=0;j<16;++j){b->ads.capture_instance[i][j]=nul;b->ads.capture_class[i][j]=nul;}b->ads.capture_global[i]=nul;}
+ // etapa 6: regsets por motor (classe GuC, instancia) na pagina regOff
+ if(!checkKernelArgument("-wex-g15-guc70-noregset")) {
+  uint32_t dss=mmio?*reinterpret_cast<volatile uint32_t *>(mmio+0x913C):0; g15E6[6]=dss;
+  uint32_t ss=0; if(dss && dss!=~0U)ss=static_cast<uint32_t>(__builtin_ctz(dss));
+  const uint32_t steer=(1U<<1)|(0U<<12)|((ss&0xF)<<20);   // NEEDS_STEERING | grupo (fatia 0) | instancia (DSS)
+  g15E6[5]=steer;
+  struct En{uint8_t cls,inst;uint32_t base;bool on;} en[] {{0,0,0x2000,true},{3,0,0x22000,true},
+   {1,0,0x1C0000,(vd&1)!=0},{1,2,0x1D0000,(vd&4)!=0},{2,0,0x1C8000,(ve&1)!=0}};
+  auto rs=reinterpret_cast<G15GucMmioReg70 *>(va+regOff); uint32_t used=0;
+  for(auto &e:en) {
+   if(!e.on)continue;
+   const uint32_t c=g15E6Regset(rs+used,e.base,e.cls==0,steer);
+   b->ads.reg_state_list[e.cls][e.inst].address=base+regOff+used*sizeof(G15GucMmioReg70);
+   b->ads.reg_state_list[e.cls][e.inst].count=static_cast<uint16_t>(c);
+   used+=c; const uint32_t k=e.cls==0?1:e.cls==3?2:e.cls==1?3:4; g15E6[k]+=c;
+  }
+  g15E6[0]=used; g15E6[10]=1;
+ }
  b->ads.scheduler_policies=base+offsetof(G15GucAdsBlob70,policies);
  b->ads.gt_system_info=base+offsetof(G15GucAdsBlob70,system_info);
  b->ads.private_data=base+privOff;
