@@ -4373,7 +4373,9 @@ __attribute__((noreturn,noinline)) static void g15E4Panic(const char *what,uint3
 // 31 GDRST que nao limpou | v3: 32 chutes pedidos, 33 contextos desligados/religados no chute, 34 semaforos pulados no
 // chute, 35 chutados fora de semaforo, 36 stamps orfaos concluidos, 37 tipo do ultimo timeout (IGHwCsType), 38 contextos
 // morrendo (sem anel/LRC/tarefa) pulados, 39 v6: contextos desregistrados na entrada do free (antes de soltar o anel)
-static uint32_t g15E7[40] {};
+// 7b: 40 canais devolvidos ao IOAccel, 41 deles em parada de fila (em+0x94 = 4), 42 resetGraphicsEngine (nosso), 43
+// contextos reparados nele, 44 stamps orfaos sem dono, 45 recuperacoes completas por restart repetido, 46 ultimo idx, 47 -
+static uint32_t g15E7[48] {};
 static volatile uint32_t g15E7KickCls {};
 static const uint8_t *g15E7Lut {}, *g15E7LutSci {};
 static mach_vm_address_t g15E7SigStamp {}, g15E7GetStamps {};
@@ -4384,6 +4386,7 @@ static void g15E7Kick(uint32_t ms,uint32_t trig);
 static void g15E7Golden();
 static thread_call_t g15E7Call {};
 static void g15E7Fire(thread_call_param_t,thread_call_param_t);
+static bool g15E7ResetEngine(void *,void *);
 static void (*g15E7BeginReset)(void *) {}, (*g15E7EndReset)(void *) {};
 static volatile uint32_t g15E7Trig {};
 static bool g15E7HangPanic() {static int v=-1;if(v<0)v=checkKernelArgument("-wex-g15-guc70-hangpanic")?1:0;return v;}
@@ -5039,6 +5042,10 @@ static void g15E3Install(KernelPatcher &patcher,mach_vm_address_t address,size_t
  if(e4 && !g15E7Call)g15E7Call=thread_call_allocate(g15E7Fire,nullptr);
  if(e4 && g15E4Lock && !checkKernelArgument("-wex-g15-guc70-nopre"))
   IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70E7Pre",g15E7PatchFree(patcher,address,size));
+ if(e4 && g15E4Lock && !checkKernelArgument("-wex-g15-guc70-nocanal")) {   // 7b: resetGraphicsEngine sem GDRST no modo 70
+  static const uint8_t pRge[12] {0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54};   // 0x43576
+  IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70E7Rge",g15E3Entry(patcher,address,size,0x43576,pRge,reinterpret_cast<const void *>(g15E7ResetEngine)));
+ }
  const bool e4ok=!e4 || (g15E4Lock && g15Ct70RxLock && g15E4InvTlb==reinterpret_cast<void (*)(void *)>(address+0x20b0a));
  const char *st[5] {
   g15E3Entry(patcher,address,size,0x203e6,pCtb,reinterpret_cast<const void *>(g15E3RegCtb)),
@@ -5670,6 +5677,42 @@ static bool g15E7StampDone(void *em,uint32_t idx) {
  ++g15E7[36];
  return true;
 }
+// Etapa 7b: o caminho de canal da Apple no modo 70. O eventTimeout (nosso) devolve o canal do contexto dono do stamp e
+// o IOAF2 faz o restart dele: IOAccelFIFOChannel2::restart marca a fence do pedido culpado com erro (o app recebe "GPU
+// travou"), IGAccelFIFOChannel::resetHardwareAndReplay chama IGHardwareRingBuffer::resetGraphicsEngine(hc) e manda um stamp
+// novo (incrementStamp + submitStampCommand -> nosso envio) e espera 1 s. No modo 70 o resetGraphicsEngine nao faz GDRST
+// (o motor e do GuC): desliga o contexto no GuC, imagem limpa, anula batches e semaforos do anel (sobram os stamps, como o
+// CS5::processGPUReset deixa so o stamp do culpado), religa e devolve true.
+static G15E4Ctx *g15E7Owner(uint32_t idx,bool &pend) {   // sob g15E4Lock
+ pend=false;
+ for(uint32_t i=0;i<g15E4TabN;++i) {
+  auto &e=g15E4Tab[i]; if(!e.st || !e.cpu || !g15E7Alive(&e))continue;
+  auto ch=*reinterpret_cast<uint8_t *const *>(reinterpret_cast<const uint8_t *>(e.hc)+0xb8);
+  if(!ch || *reinterpret_cast<const uint32_t *>(ch+0x20)!=idx)continue;
+  g15E7Flush(e.cpu+0x1000/4,0x40);
+  if((e.cpu[0x1014/4]&0x1FFFFC)!=(e.cpu[0x101C/4]&0x1FFFF8)){pend=true;return &e;}
+ }
+ return nullptr;
+}
+static bool g15E7ResetEngine(void *,void *hcv) {
+ ++g15E7[42];
+ if(!hcv || !g15E4Lock || g15E7Dead)return true;
+ IOLockLock(g15E4Lock);
+ if(auto e=g15E4Find(reinterpret_cast<uint64_t>(hcv)); e && e->cpu && g15E7Alive(e) && !g15E7Dead) {
+  if(e->st==3) {
+   g15E4Want(0x1002,e->id,0); const uint32_t q[3] {0x1001,e->id,0}; g15E4Send(q,3); g15E4Wait(0x1002,e->id); g15E4Want(0,0);
+   e->st=1;
+  }
+  if(!g15E7Dead) {
+   g15E7Flush(e->cpu+0x1000/4,0x40);
+   const uint32_t h=e->cpu[0x1014/4];
+   g15E7Fix(e,h,true); ++g15E7[43];
+   if(e->st==1 && (h&0x1FFFFC)!=(e->cpu[0x101C/4]&0x1FFFF8))g15E7Enable(e);
+  }
+ }
+ IOLockUnlock(g15E4Lock);
+ return true;
+}
 // Recarga do GuC 70 depois do GDRST do GuC: a sequencia do IGHardwareGuC::loadGuCBinary (16.0.0, 0x20196-0x20325) com o
 // firmware do buffer proprio. WOPCM (0xC340/0xC050) so se destravou (os valores do boot ficam em g15E7[27..28]).
 static uint32_t g15E7Load() {
@@ -5912,11 +5955,34 @@ static uint64_t g15EvtTimeoutWrap(void *self,uint64_t idx,uint64_t c,uint64_t d,
    }
    // v7 (R1 17:11: CAT 0 e morrendo 0 com a v6, mas o laco de semaforos seguiu): o chute pega todas as classes (o BCS e o
    // VCS esperam stamps do RCS) e o stamp e orfao quando nenhum contexto vivo DONO dele (canal+0x20) tem trabalho
+   (void)gc;
+   // 7b: parada de fila (em+0x94 = 4, commandQueueStop/handleFinishChannelRestart) decide na hora; os outros no 2o
+   // timeout. Dono pendente -> devolve o canal (restart da Apple + nosso resetGraphicsEngine). Sem dono pendente -> stamp
+   // orfao concluido. O mesmo idx com 3 restarts em 30 s -> recuperacao completa. -wex-g15-guc70-nocanal volta a v7.
+   static int noCanal=-1; if(noCanal<0)noCanal=checkKernelArgument("-wex-g15-guc70-nocanal")?1:0;
+   const uint32_t rtype=*reinterpret_cast<volatile uint32_t *>(static_cast<uint8_t *>(self)+0x94);
+   if(!noCanal && !g15E7Busy && !g15E7Dead && (rtype==4 || cnt[i]>=2) && g15E4Lock && IOLockTryLock(g15E4Lock)) {
+    bool pend=false; G15E4Ctx *own=g15E7Owner(i,pend);
+    void *ch=own?*reinterpret_cast<void **>(reinterpret_cast<uint8_t *>(own->hc)+0xb8):nullptr;
+    IOLockUnlock(g15E4Lock);
+    g15E7[46]=i; cnt[i]=0;
+    if(ch && pend) {
+     static uint64_t rT[64] {}; static uint32_t rN[64] {};
+     rN[i]=(rT[i] && now-rT[i]<30000000000ULL)?rN[i]+1:1; rT[i]=now;
+     if(rN[i]>=3){rN[i]=0;++g15E7[45];__atomic_or_fetch(&g15E7Want,0x10U,__ATOMIC_RELAXED);g15E7Kick(0,3);return 0;}
+     ++g15E7[40]; if(rtype==4)++g15E7[41];
+     return reinterpret_cast<uint64_t>(ch);
+    }
+    if(g15E7StampDone(self,i))++g15E7[44];
+    return 0;
+   }
+   if(noCanal) {
    if(cnt[i]==2 && !g15E7Busy){++g15E7[32];__atomic_or_fetch(&g15E7KickCls,0xFU,__ATOMIC_RELAXED);g15E7Kick(0,6);}
    else if(cnt[i]>=3 && !g15E7Busy) {
-    cnt[i]=0; (void)gc;
+    cnt[i]=0;
     if(!(!g15E7IdxPending(i) && g15E7StampDone(self,i)))
      {__atomic_or_fetch(&g15E7Want,0x10U,__ATOMIC_RELAXED);g15E7Kick(0,3);}
+   }
    }
    return reinterpret_cast<uint64_t(*)(void *,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t)>(g15EvtTimeoutOrg)(self,idx,c,d,e,f);
   }
