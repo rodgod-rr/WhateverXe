@@ -4322,6 +4322,15 @@ static uint32_t g15Ct70Up_[10] {};             // ok, fwack, selfcfg x6, ctl, us
 static uint32_t g15Ct70Ev[8][3] {}, g15Ct70EvN {};   // eventos G2H vistos (hxg0, dw1, dw2)
 static uint32_t g15E3Act[12][2] {}, g15E3ActN {};      // acoes 33 da Apple engolidas pelo stub
 static uint32_t g15E3Seen[4] {};                       // regctb, acoes, submits, -
+// Etapa 4: eventos G2H tratados no leitor. g15Ct70Want = {acao, id, visto}: a espera de MODE_DONE/DEREGISTER_DONE.
+static volatile uint32_t g15Ct70Want[3] {};
+static uint32_t g15E4Ev[8] {};   // total, MODE_DONE, DEREGISTER_DONE, CONTEXT_RESET 0x1008, ENGINE_FAILURE 0x1009, outros, ultimo outro hxg0, dw1
+static void g15Ct70OnEvent(const uint32_t *msg) {
+ const uint32_t a=msg[0]&0xFFFF; auto &e=g15E4Ev; ++e[0];
+ if(a==0x1002)++e[1]; else if(a==0x4600)++e[2]; else if(a==0x1008)++e[3]; else if(a==0x1009)++e[4];
+ else {++e[5];e[6]=msg[0];e[7]=msg[1];}
+ if(a==g15Ct70Want[0] && msg[1]==g15Ct70Want[1])g15Ct70Want[2]=1;
+}
 static uint32_t g15GucMmioSend(const uint32_t *q,uint32_t len,uint32_t &us) {
  auto m=g15HangMmio; uint32_t h=0; us=0;
  auto r=[&](uint32_t a){return *reinterpret_cast<volatile uint32_t *>(m+a);};
@@ -4371,7 +4380,7 @@ static bool g15Ct70Recv(uint32_t fence,uint32_t *resp,uint32_t &rn) {
  while(h!=t) {
   const uint32_t hdr=b[h], n=hdr&0xFF; uint32_t msg[8] {};
   for(uint32_t i=0;i<n && i<8;++i)msg[i]=b[(h+1+i)%SZ];
-  if(((msg[0]>>28)&7)==1){const uint32_t k=g15Ct70EvN++;if(k<8){g15Ct70Ev[k][0]=msg[0];g15Ct70Ev[k][1]=msg[1];g15Ct70Ev[k][2]=msg[2];}}
+  if(((msg[0]>>28)&7)==1){const uint32_t k=g15Ct70EvN++;if(k<8){g15Ct70Ev[k][0]=msg[0];g15Ct70Ev[k][1]=msg[1];g15Ct70Ev[k][2]=msg[2];}g15Ct70OnEvent(msg);}
   else if((hdr>>16)==fence && resp){rn=n;for(uint32_t i=0;i<4;++i)resp[i]=msg[i];got=true;}
   h=(h+1+n)%SZ;
  }
@@ -4455,6 +4464,181 @@ __attribute__((noreturn,noinline)) static void g15E3Submit(void *,uint32_t uk,co
   g15E3Seen[0],g15E3Seen[1],g15E3Seen[2],s0,r(0xC000));
  panic("%s",msg);
 }
+// Etapa 4 do GuC 70: envio definitivo. submitWorkItem(this, uk, SGfxContextDescriptor&, csType, r8, r9, tail) vem so do
+// IGScheduler4::push com desc = hc+0x89 (hc = IGHardwareContext). tail em bytes (o addItem da Apple poe tail<<15 = qwords
+// <<18 no WQ 33). Por hc: id GuC proprio (tabela por hc, ids 1..4095 num bitmap), REGISTER_CONTEXT + politicas no 1o
+// envio, tail na imagem da LRC (+0x101C = CTX_RING_TAIL, como o guc_set_lrc_tail do i915; CPU da LRC = *(hc+0x98)+0x38,
+// como a captura do modo host) e SCHED_CONTEXT 0x1000; na 1a vez SCHED_CONTEXT_MODE_SET 0x1001 enable e espera o G2H
+// MODE_DONE 0x1002 (__guc_add_request). Liberacao: IGScheduler4::cleanupSharedPrivateData(hc) (chamado pelo
+// IGHardwareContext::free antes de soltar a LRC) -> invalidateTLB da Apple (MMIO 0xCEE8) + MODE_SET disable/MODE_DONE +
+// DEREGISTER_CONTEXT/DONE (guc_lrc_desc_unpin exige o contexto desligado). LRCA mudou no mesmo hc -> idem antes do novo
+// registro. Tudo sob um IOLock (o submitWorkItem original ja bloqueia com thread_block). Qualquer falha panica com o estado.
+struct G15E4Ctx {uint64_t hc; uint32_t lrc; uint16_t id; uint8_t cls, st;};   // st: 0 vazio, 1 registrado, 3 ligado
+static constexpr uint32_t g15E4TabN=8192, g15E4IdN=4096;
+static G15E4Ctx g15E4Tab[g15E4TabN] {};
+static uint64_t g15E4Ids[g15E4IdN/64] {};
+static IOLock *g15E4Lock {};
+static bool g15Guc70E4 {};
+static void (*g15E4InvTlb)(void *) {};
+// 0 submits, 1 registros, 2 ligados, 3 sched, 4 frees, 5 desregistros, 6 lrca trocada, 7 ativos, 8 max ativos,
+// 9 ultimo dw0, 10 ultimo tail, 11 ultimo cs, 12 ultimo id, 13 us max envio, 14 free sem registro, 15 pid WindowServer,
+// 16 ticks da vigia, 17 submits na ultima vigia, 18 vigias paradas seguidas, 19 classes vistas (bits), 20 ultimo uk
+static uint32_t g15E4St[24] {};
+static volatile uint32_t *g15E4LastLrc {};
+static uint64_t g15E4LastHc {};
+static uint32_t g15E4Home(uint64_t hc) {return static_cast<uint32_t>(((hc>>4)*0x9E3779B97F4A7C15ULL)>>51)&(g15E4TabN-1);}
+static G15E4Ctx *g15E4Find(uint64_t hc) {
+ for(uint32_t i=g15E4Home(hc),n=0;n<g15E4TabN;++n,i=(i+1)&(g15E4TabN-1)) {
+  if(!g15E4Tab[i].st)return nullptr;
+  if(g15E4Tab[i].hc==hc)return &g15E4Tab[i];
+ }
+ return nullptr;
+}
+static G15E4Ctx *g15E4Insert(uint64_t hc) {
+ for(uint32_t i=g15E4Home(hc),n=0;n<g15E4TabN;++n,i=(i+1)&(g15E4TabN-1))
+  if(!g15E4Tab[i].st){g15E4Tab[i]=G15E4Ctx{hc,0,0,0,0};return &g15E4Tab[i];}
+ return nullptr;
+}
+static void g15E4Erase(G15E4Ctx *e) {   // sondagem linear sem lapide (desloca para tras)
+ uint32_t i=static_cast<uint32_t>(e-g15E4Tab), j=i;
+ for(;;) {
+  j=(j+1)&(g15E4TabN-1);
+  if(!g15E4Tab[j].st)break;
+  const uint32_t k=g15E4Home(g15E4Tab[j].hc);
+  if((j>i && (k<=i || k>j)) || (j<i && (k<=i && k>j))){g15E4Tab[i]=g15E4Tab[j];i=j;}
+ }
+ g15E4Tab[i]=G15E4Ctx{};
+}
+static uint16_t g15E4IdAlloc() {
+ static uint32_t hint=1;
+ for(uint32_t n=0;n<g15E4IdN;++n) {
+  const uint32_t id=(hint+n)%g15E4IdN; if(!id)continue;
+  if(!(g15E4Ids[id/64]&(1ULL<<(id%64)))){g15E4Ids[id/64]|=1ULL<<(id%64);hint=id+1;return static_cast<uint16_t>(id);}
+ }
+ return 0;
+}
+static void g15E4IdFree(uint16_t id) {g15E4Ids[id/64]&=~(1ULL<<(id%64));}
+static int g15E4State(char *out,size_t n) {
+ auto m=g15HangMmio; auto c=g15Guc70CtbVa;
+ auto r=[&](uint32_t a){return m?*reinterpret_cast<volatile uint32_t *>(m+a):0xDEADBEEFU;};
+ uint32_t hH=0,hT=0,hS=0,gH=0,gT=0,gS=0;
+ if(c){g15Clf(c);g15Clf(c+0x800/4);__asm__ volatile("mfence":::"memory");hH=c[0];hT=c[1];hS=c[2];gH=c[0x200];gT=c[0x201];gS=c[0x202];}
+ uint32_t l[4] {};
+ if(auto p=g15E4LastLrc){g15Clf(p+0x1000/4);__asm__ volatile("mfence":::"memory");l[0]=p[0x1014/4];l[1]=p[0x101C/4];l[2]=p[0x1024/4];l[3]=p[0x102C/4];}
+ auto &s=g15E4St; auto &e=g15E4Ev; auto &a=g15E3Act;
+ return snprintf(out,n,"sub %u reg %u on %u sched %u free %u dereg %u troca %u ativos %u (max %u) semreg %u | ult d0 %08x tail %x cs %u id %u uk %u "
+  "cls %x | lrc h %x t %x st %x ctl %x | ev %u mdone %u ddone %u reset %u engfail %u outros %u (%08x %08x) | usmax %u | "
+  "rcs h %x t %x st %x ctl %x els %08x %08x | bcs h %x t %x vcs h %x t %x vecs h %x t %x | descH h %x t %x st %x descG h %x t %x st %x | "
+  "apple33 n %u ult %x:%x | ws %u vig %u | c000 %08x",
+  s[0],s[1],s[2],s[3],s[4],s[5],s[6],s[7],s[8],s[14],s[9],s[10],s[11],s[12],s[20],s[19],l[0],l[1],l[2],l[3],
+  e[0],e[1],e[2],e[3],e[4],e[5],e[6],e[7],s[13],
+  r(0x2034),r(0x2030),r(0x2038),r(0x203C),r(0x2234),r(0x2238),r(0x22034),r(0x22030),r(0x1C0034),r(0x1C0030),r(0x1C8034),r(0x1C8030),
+  hH,hT,hS,gH,gT,gS,g15E3ActN,g15E3ActN?a[(g15E3ActN-1)%12][0]:0,g15E3ActN?a[(g15E3ActN-1)%12][1]:0,s[15],s[16],r(0xC000));
+}
+__attribute__((noreturn,noinline)) static void g15E4Panic(const char *what,uint32_t v0,uint32_t v1,uint32_t v2) {
+ static char msg[1600];
+ int k=snprintf(msg,sizeof(msg),"G15 GuC70 etapa4: %s (%08x %08x %08x) | ",what,v0,v1,v2);
+ if(k>0 && static_cast<size_t>(k)<sizeof(msg))g15E4State(msg+k,sizeof(msg)-k);
+ panic("%s",msg);
+}
+static uint32_t g15E4Send(const uint32_t *a,uint32_t n) {
+ uint32_t rs[4] {}, us=0;
+ const uint32_t r=g15Ct70Send(a,n,rs,us);
+ if(us>g15E4St[13])g15E4St[13]=us;
+ if((r>>28)!=0xF)g15E4Panic("H2G falhou",a[0],n>1?a[1]:0,r);
+ return r;
+}
+// Espera o evento G2H {acao, id} (g15Ct70Want armado ANTES do envio do pedido).
+static void g15E4Wait(uint32_t action,uint32_t id) {
+ for(uint32_t us=0;us<1000000;us+=10) {
+  if(g15Ct70Want[2])return;
+  uint32_t dummy[4],rn=0; g15Ct70Recv(0x10000,dummy,rn);
+  if(g15Ct70Want[2])return;
+  IODelay(10);
+ }
+ g15E4Panic("G2H nao veio",action,id,0);
+}
+static void g15E4Want(uint32_t action,uint32_t id) {g15Ct70Want[0]=action;g15Ct70Want[1]=id;g15Ct70Want[2]=0;}
+static void g15E4Drop(G15E4Ctx *e) {
+ const uint32_t id=e->id;
+ if(e->st==3){g15E4Want(0x1002,id);const uint32_t q[3] {0x1001,id,0};g15E4Send(q,3);g15E4Wait(0x1002,id);}
+ g15E4Want(0x4600,id); const uint32_t q[2] {0x4503,id}; g15E4Send(q,2); g15E4Wait(0x4600,id);
+ g15E4Want(0,0);
+ if(e->hc==g15E4LastHc){g15E4LastHc=0;g15E4LastLrc=nullptr;}
+ g15E4IdFree(e->id); g15E4Erase(e); --g15E4St[7]; ++g15E4St[5];
+}
+static uint64_t g15E4Submit(void *,uint32_t uk,const uint32_t *desc,uint32_t cs,uint32_t,uint32_t,uint32_t tail) {
+ static const uint32_t cls[6] {0,4,3,1,5,2};
+ const uint32_t d0=desc[0], gc=(cs&0xFF)<6?cls[cs&0xFF]:5;
+ const auto hc=reinterpret_cast<const uint8_t *>(desc)-0x89;
+ if(gc>3)g15E4Panic("classe invalida",cs,d0,0);
+ auto buf=*reinterpret_cast<uint8_t *const *>(hc+0x98);
+ auto lrc=buf?*reinterpret_cast<volatile uint32_t *const *>(buf+0x38):nullptr;
+ const uint64_t lsz=buf?*reinterpret_cast<const uint64_t *>(buf+0x20):0;
+ if(!lrc || (reinterpret_cast<uint64_t>(lrc)>>47)!=0x1FFFF || lsz<0x2000 || (reinterpret_cast<uint64_t>(lrc)&0xFFF))
+  g15E4Panic("LRC sem endereco CPU",d0,static_cast<uint32_t>(reinterpret_cast<uint64_t>(buf)),static_cast<uint32_t>(lsz));
+ IOLockLock(g15E4Lock);
+ auto &s=g15E4St; ++s[0]; ++g15E3Seen[2];
+ s[9]=d0; s[10]=tail; s[11]=cs; s[19]|=1U<<gc; s[20]=uk;
+ const uint64_t key=reinterpret_cast<uint64_t>(hc);
+ G15E4Ctx *e=g15E4Find(key);
+ if(e && e->lrc!=(d0>>12)){++s[6];g15E4Drop(e);e=nullptr;}
+ if(!e) {
+  const uint16_t id=g15E4IdAlloc();
+  e=id?g15E4Insert(key):nullptr;
+  if(!e)g15E4Panic("sem id/tabela cheia",id,s[7],d0);
+  e->lrc=d0>>12; e->id=id; e->cls=static_cast<uint8_t>(gc);
+  // REGISTER_CONTEXT: flags KMD, idx, classe, mascara logica 1, wq 0, hwlrca = dw0 do descritor
+  const uint32_t reg[12] {0x4502,1,id,gc,1,0,0,0,0,0,d0,0};
+  g15E4Send(reg,12);
+  e->st=1; ++s[1]; if(++s[7]>s[8])s[8]=s[7];
+  // politicas do i915 (guc_context_policy_init_v70): prioridade KMD_NORMAL 2, quantum 1 ms, preempcao 640 ms, slpc 0
+  const uint32_t pol[10] {0x100B,id,(0x2003U<<16)|1,2,(0x2001U<<16)|1,1000,(0x2002U<<16)|1,640000,(0x2005U<<16)|1,0};
+  g15E4Send(pol,10);
+ }
+ s[12]=e->id; g15E4LastHc=key; g15E4LastLrc=lrc;
+ lrc[0x101C/4]=tail; g15Clf(lrc+0x101C/4); __asm__ volatile("mfence":::"memory");
+ if(e->st!=3) {
+  g15E4Want(0x1002,e->id); const uint32_t q[3] {0x1001,e->id,1}; g15E4Send(q,3); g15E4Wait(0x1002,e->id); g15E4Want(0,0);
+  e->st=3; ++s[2];
+ } else {
+  const uint32_t q[2] {0x1000,e->id}; g15E4Send(q,2); ++s[3];
+ }
+ IOLockUnlock(g15E4Lock);
+ return 1;
+}
+// IGScheduler4::cleanupSharedPrivateData(this, hc): original = invalidateTLB(guc) + DetachContextDescFromGucContext (33).
+static void g15E4Free(void *sched,const uint8_t *hc) {
+ void *guc=sched?*reinterpret_cast<void *const *>(static_cast<const uint8_t *>(sched)+0x488):nullptr;
+ if(guc && g15E4InvTlb)g15E4InvTlb(guc);
+ IOLockLock(g15E4Lock);
+ ++g15E4St[4];
+ if(auto e=g15E4Find(reinterpret_cast<uint64_t>(hc)))g15E4Drop(e); else ++g15E4St[14];
+ IOLockUnlock(g15E4Lock);
+}
+// Vigia da etapa 4 (a cada 10 s depois dos 25 s): publica G15Guc70E4 e panica com o estado se o 1o envio nao veio,
+// se o envio parou com trabalho pendente no RCS por 30 s, ou se o WindowServer nao subiu em ~3 min.
+static uintptr_t g15E4ProcName {};
+static bool g15E4Tick() {
+ auto &s=g15E4St; ++s[16];
+ auto m=g15HangMmio;
+ auto r=[&](uint32_t a){return m?*reinterpret_cast<volatile uint32_t *>(m+a):0U;};
+ if(!s[15] && g15E4ProcName) {
+  for(int pid=1;pid<3000 && !s[15];++pid) {
+   char nm[32] {}; reinterpret_cast<void (*)(int,char *,int)>(g15E4ProcName)(pid,nm,sizeof(nm));
+   if(!strcmp(nm,"WindowServer"))s[15]=pid;
+  }
+ }
+ IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70E4St",s,sizeof(g15E4St));
+ IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70E4Ev",g15E4Ev,sizeof(g15E4Ev));
+ if(!s[0])g15E4Panic("vigia: nenhum submit",s[16],0,0);
+ const bool pend=(r(0x2034)&0x1FFFFC)!=(r(0x2030)&0x1FFFF8);
+ if(s[0]==s[17] && pend)++s[18]; else s[18]=0;
+ s[17]=s[0];
+ if(s[18]>=3)g15E4Panic("vigia: envio parado com RCS pendente 30s",s[18],r(0x2034),r(0x2030));
+ if(!s[15] && s[16]>=16)g15E4Panic("vigia: sem WindowServer em ~3 min",s[16],0,0);
+ return true;
+}
 // Patch no lugar da entrada (12 bytes): movabs rax,fn; jmp rax. Confere o prologo do disco antes.
 static const char *g15E3Entry(KernelPatcher &patcher,mach_vm_address_t address,size_t size,uint32_t off,const uint8_t (&pro)[12],const void *fn) {
  if(size<off+12)return "Size";
@@ -4471,15 +4655,29 @@ static void g15E3Install(KernelPatcher &patcher,mach_vm_address_t address,size_t
  static const uint8_t pAct[12] {0x55,0x48,0x89,0xe5,0x48,0x89,0xf8,0x48,0x8b,0xbf,0x10,0x0a};   // 0x21810
  static const uint8_t pMmio[12] {0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54};  // 0x2265a
  static const uint8_t pSub[12] {0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54};   // 0x21baa
- const char *st[4] {
+ static const uint8_t pCln[12] {0x55,0x48,0x89,0xe5,0x41,0x56,0x53,0x48,0x89,0xf3,0x49,0x89};   // 0x1e126
+ // etapa 4 (padrao): envio 70 definitivo + DEREGISTER no cleanupSharedPrivateData; -wex-g15-guc70-e3 = teste da etapa 3
+ const bool e4=!checkKernelArgument("-wex-g15-guc70-e3");
+ if(e4) {
+  if(!g15E4Lock)g15E4Lock=IOLockAlloc();
+  g15E4InvTlb=reinterpret_cast<void (*)(void *)>(patcher.solveSymbol<mach_vm_address_t>(kextIntelTGL.loadIndex,
+   "__ZN13IGHardwareGuC13invalidateTLBEv",address,size)); patcher.clearError();
+  g15E4ProcName=patcher.solveSymbol(KernelPatcher::KernelID,"_proc_name"); patcher.clearError();
+ }
+ const bool e4ok=!e4 || (g15E4Lock && g15E4InvTlb==reinterpret_cast<void (*)(void *)>(address+0x20b0a));
+ const char *st[5] {
   g15E3Entry(patcher,address,size,0x203e6,pCtb,reinterpret_cast<const void *>(g15E3RegCtb)),
   g15E3Entry(patcher,address,size,0x21810,pAct,reinterpret_cast<const void *>(g15E3Action)),
   g15E3Entry(patcher,address,size,0x2265a,pMmio,reinterpret_cast<const void *>(g15E3Action)),
-  g15E3Entry(patcher,address,size,0x21baa,pSub,reinterpret_cast<const void *>(g15E3Submit))};
- static char s[96]; snprintf(s,sizeof(s),"regctb %s acao %s mmio %s submit %s",st[0],st[1],st[2],st[3]);
- g15Guc70E3=!strcmp(st[0],"Ready") && !strcmp(st[1],"Ready") && !strcmp(st[2],"Ready") && !strcmp(st[3],"Ready");
+  e4ok?g15E3Entry(patcher,address,size,0x21baa,pSub,e4?reinterpret_cast<const void *>(g15E4Submit):reinterpret_cast<const void *>(g15E3Submit)):"NoE4",
+  !e4?"-":e4ok?g15E3Entry(patcher,address,size,0x1e126,pCln,reinterpret_cast<const void *>(g15E4Free)):"NoE4"};
+ static char s[128]; snprintf(s,sizeof(s),"%s regctb %s acao %s mmio %s submit %s cleanup %s ps %d",e4?"e4":"e3",
+  st[0],st[1],st[2],st[3],st[4],g15E4ProcName?1:0);
+ g15Guc70E3=!strcmp(st[0],"Ready") && !strcmp(st[1],"Ready") && !strcmp(st[2],"Ready") && !strcmp(st[3],"Ready") &&
+  (!e4 || !strcmp(st[4],"Ready"));
+ g15Guc70E4=e4 && g15Guc70E3;
  IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70E3",s);
- SYSLOG("igfx","G15 GuC 70 etapa 3: %s",s);
+ SYSLOG("igfx","G15 GuC 70 etapa 3/4: %s",s);
 }
 // Etapa 1 do GuC 70: a Apple ainda fala a interface 33 depois do READY, entao o boot de teste termina aqui com os valores.
 __attribute__((noreturn,noinline)) static void g15Guc70ReadyPanic(uint64_t ret) {
@@ -4519,6 +4717,10 @@ static void g15Guc70WatchFire(thread_call_param_t,thread_call_param_t) {
  static const uint32_t regs[] {0xC000,0xCEE8,0xC314,0xC310,0xC300,0xC304,0xC308,0xC30C,0xC340,0xC050,0xC064,0xC068,
   0xC184,0xC188,0xC18C,0xC190,0xC194,0xC198,0xA188,0x130044,0xA278,0xD84,0x13816C,0x9424};
  uint32_t v[arrsize(regs)]; for(size_t i=0;i<arrsize(regs);++i)v[i]=r(regs[i]);
+ if(g15Guc70E4 && g15E4Tick()) {   // etapa 4: vigia periodica (10 s)
+  uint64_t dl; clock_interval_to_deadline(10,kSecondScale,&dl); thread_call_enter_delayed(g15Guc70Watch,dl);
+  return;
+ }
  if(g15Guc70E3) {   // etapa 3: o 1o submitWorkItem nao veio em 25 s
   auto &a=g15E3Act; auto &u=g15Ct70Up_;
   panic("G15 GuC70 etapa3 vigia 25s: sem submit | vistos regctb %u acoes %u submit %u | ctbup %x selfcfg %08x ctl %08x | "
