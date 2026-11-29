@@ -4215,6 +4215,7 @@ __attribute__((noreturn,noinline)) static void g15Guc70ReadyPanic(uint64_t ret) 
   g15Guc70Rec[0],g15Guc70Rec[1],g15Guc70Rec[2],g15Guc70Rec[3],g15Guc70Rec[4],g15Guc70Rec[5],g15Guc70Rec[6],g15Guc70Rec[7],
   g15Guc70Rec[8],g15Guc70Rec[9],lg[0],lg[1],lg[2],lg[3],lg[4],lg[5],lg[6],lg[7]);
 }
+__attribute__((noreturn,noinline)) static void g15Guc70ReadyPanicNow() { g15Guc70ReadyPanic(1); }
 // G15 (28/11, v6): rastro do start no escalonador 4. Cada etapa escreve ">nome" antes e "<nome = r" depois, na tela
 // (-v); a ultima linha numa foto mostra onde travou. So integer/ponteiro nos 6 registradores de argumento (todas as
 // funcoes abaixo), so as 3 primeiras chamadas de cada.
@@ -4530,6 +4531,9 @@ static uint64_t g15AdsWrap(void *guc) {
   g15HangMmio=accel ? *reinterpret_cast<volatile uint8_t **>(accel+0x1240) : nullptr;
   if(r&0xFF)g15Ads70Build(guc,g15HangMmio);
   IORegistryEntry::getRegistryRoot()->setProperty("G15GucAds70",g15Guc70Rec,sizeof(g15Guc70Rec));
+  SYSLOG("igfx","G15 GuC 70 ADS: estado %u ads %08x sz %x log %08x devid %08x prm %08x %08x %08x %08x %08x %08x",
+   g15Guc70Rec[9],g15Guc70Rec[0],g15Guc70Rec[1],g15Guc70Rec[2],g15Guc70Rec[4],g15Guc70Rec[10],g15Guc70Rec[11],
+   g15Guc70Rec[12],g15Guc70Rec[13],g15Guc70Rec[14],g15Guc70Rec[15]);
   return r;
  }
  uint32_t rec[6] {0xFFFFFFFF,0,0,0,0,0};
@@ -4597,6 +4601,23 @@ __attribute__((noinline)) static void g15Sched4Diag(KernelPatcher &patcher,size_
   const char *g70=g15Guc70Swap(patcher,address,size);
   IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70",g70);
   SYSLOG("igfx","G15 GuC 70: %s",g70);
+  // v2 (29/11): o panic do READY ia pelo rastro do loadGuCBinary, mas no 1o boot o Lilu ficou sem memoria de trampolim
+  // ("not enough executable memory") e nao houve panic. Agora e patch no lugar, no caminho de sucesso (0x203a5, logo
+  // depois de ler ukernel 0xF0): xor esi,esi; mov edx,7; call SafeForceWake (12 bytes) -> movabs rax,fn; call rax.
+  if(g15Guc70On && !checkKernelArgument("-wex-g15-guc70-nopanic")) {
+   static const uint8_t okFind[12] {0x31,0xf6,0xba,0x07,0x00,0x00,0x00,0xe8,0x79,0x88,0x00,0x00};
+   uint8_t okRepl[12] {0x48,0xb8,0,0,0,0,0,0,0,0,0xff,0xd0};
+   const auto fnp=reinterpret_cast<uint64_t>(g15Guc70ReadyPanicNow); memcpy(okRepl+2,&fnp,8);
+   auto site=reinterpret_cast<uint8_t *>(address+0x203a5);
+   const char *st="Mismatch";
+   if(size>0x203b1 && !memcmp(site,okFind,sizeof(okFind))) {
+    KernelPatcher::LookupPatch patch {&kextIntelTGL,okFind,okRepl,sizeof(okRepl),1};
+    patcher.applyLookupPatch(&patch,site,sizeof(okRepl)+1);patcher.clearError();
+    st=!memcmp(site,okRepl,sizeof(okRepl))?"Ready":"PatchFailed";
+   }
+   IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70ReadyPanic",st);
+   SYSLOG("igfx","G15 GuC 70 panic do READY: %s",st);
+  }
  } else {
   const char *g35=g15Guc35Swap(patcher,address,size);
   IORegistryEntry::getRegistryRoot()->setProperty("G15Guc35",g35);
@@ -4627,7 +4648,8 @@ __attribute__((noinline)) static void g15Sched4Diag(KernelPatcher &patcher,size_
   IORegistryEntry::getRegistryRoot()->setProperty("G15NoCCS",ok);
   SYSLOG("igfx","G15 sched4 noccs: %s",ok?"ok":"FALHOU");
  }
- g15Sched4Trace(patcher,index,address,size);
+ // v2 (29/11): no modo 70 o rastro do acelerador fica de fora (16 trampolins; o Lilu ficou sem memoria executavel)
+ if(!g15Guc70On)g15Sched4Trace(patcher,index,address,size);
 }
 
 __attribute__((noinline)) static void g15PsrBoot(KernelPatcher &patcher,size_t index,mach_vm_address_t address,size_t size,bool fastWrRouted) {
