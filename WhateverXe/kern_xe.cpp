@@ -16057,7 +16057,10 @@ bool XE::wrapTGLFramebufferStart(IOService *that, IOService *provider) {
  // depend on a WindowServer framebuffer open after accelerator startup.
  // G15 (28/11, v7): o ThreadingMode volta a ser so do modo host. A v5 (sem acelerador, sem este bloco) bootou;
  // v4/v6 (com ele) travaram logo depois de "TGL framebuffer start entered".
- if (callbackXE->tglAcceleratorRequested && checkKernelArgument("-disablegfxfirmware")) {
+ // G15 (29/11): aquelas v4/v6 tinham o GuC v33 recusado (a trava pode nao ter sido deste bloco). No sched4 o boot trava
+ // logo apos a "piscada" da tomada do framebuffer; -wex-g15-sched4-fbthread liga o ThreadingMode 0 tambem no modo GuC.
+ const bool g15FbThread=checkKernelArgument("-wex-g15-sched4") && checkKernelArgument("-wex-g15-sched4-fbthread");
+ if (callbackXE->tglAcceleratorRequested && (checkKernelArgument("-disablegfxfirmware") || g15FbThread)) {
   auto old=OSDynamicCast(OSDictionary,that->getProperty("FeatureControl"));
   auto features=old ? OSDictionary::withDictionary(old) : OSDictionary::withCapacity(1);
   auto mode=OSNumber::withNumber(0ULL,32);
@@ -16065,6 +16068,8 @@ bool XE::wrapTGLFramebufferStart(IOService *that, IOService *provider) {
    features->setObject("ThreadingMode",mode) && that->setProperty("FeatureControl",features);
   OSSafeReleaseNULL(mode);OSSafeReleaseNULL(features);
   that->setProperty("TGLHostProviderWorkLoopSelected",ok);
+  if (g15FbThread) {IORegistryEntry::getRegistryRoot()->setProperty("G15Sched4FBThread",ok);
+   SYSLOG("igfx","G15 sched4: FB ThreadingMode=0 %s",ok?"ok":"FALHOU");}
   if (!ok) return false;
  }
  // A reused controller address must not inherit another start's PPS snapshot.
