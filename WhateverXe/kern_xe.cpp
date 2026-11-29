@@ -5570,7 +5570,9 @@ static void g15E7KickRun(uint32_t kc) {
   e.st=1; ++g15E7[33];
   g15E7Flush(e.cpu+0x1000/4,0x40);
   const uint32_t h=e.cpu[0x1014/4]&0x1FFFFC, t=e.cpu[0x101C/4]&0x1FFFF8;
-  if(!g15E7Alive(&e)){++g15E7Dying;g15E7[38]=g15E7Dying;continue;}   // v4: morrendo, a Apple solta (fica desligado)
+  // v5: morrendo -> descarta o trabalho (a v4 deixava a LRC pendente e desligada: o 3o timeout via a classe "pendente" e
+  // repetia a recuperacao completa ate o freio, R1 16:35)
+  if(!g15E7Alive(&e)){g15E7Fix(&e,0,false);continue;}
   uint32_t sz=0; auto ring=g15E7Ring(&e,sz);
   if(ring && h!=t) {
    const uint32_t p=h&(sz-1); g15Clf(ring+p/4); __asm__ volatile("mfence":::"memory");
@@ -5588,7 +5590,7 @@ static bool g15E7ClassPending(uint32_t gc) {
  if(!g15E4Lock || !IOLockTryLock(g15E4Lock))return true;
  bool pend=false;
  for(uint32_t i=0;i<g15E4TabN && !pend;++i) {
-  auto &e=g15E4Tab[i]; if(!e.st || !e.cpu || e.cls!=gc)continue;
+  auto &e=g15E4Tab[i]; if(!e.st || !e.cpu || e.cls!=gc || !g15E7Alive(&e))continue;   // v5: morrendo nao conta
   g15E7Flush(e.cpu+0x1000/4,0x40);
   pend=(e.cpu[0x1014/4]&0x1FFFFC)!=(e.cpu[0x101C/4]&0x1FFFF8);
  }
