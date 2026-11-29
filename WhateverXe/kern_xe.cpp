@@ -4204,6 +4204,9 @@ static void g15GucBootSanitize(IOPCIDevice *pci) {
  SYSLOG("igfx","G15 GuC no boot: estado %u c000=%08x (ukernel %02x) c340=%08x c050=%08x irq=%08x rcs=%x bcs=%x | gdrst=%08x c000 depois=%08x fw=%u",
   rec[0],rec[1],(rec[1]>>8)&0xFF,rec[2],rec[3],rec[4],rec[5],rec[6],rec[7],rec[8],rec[9]);
  memcpy(g15GucBootRec,rec,sizeof(rec));
+ if(checkKernelArgument("-wex-g15-sched4-bootpanic"))
+  panic("G15 GuC no boot: estado %u c000=%08x (ukernel %02x) c340=%08x c050=%08x irq=%08x rcs=%x bcs=%x | gdrst=%08x c000 depois=%08x fw=%u",
+   rec[0],rec[1],(rec[1]>>8)&0xFF,rec[2],rec[3],rec[4],rec[5],rec[6],rec[7],rec[8],rec[9]);
  if(checkKernelArgument("-wex-g15-sched4") && !checkKernelArgument("-disablegfxfirmware"))IOSleep(4000); // tempo da foto
 }
 
