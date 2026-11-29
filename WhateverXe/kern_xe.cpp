@@ -4368,7 +4368,7 @@ __attribute__((noreturn,noinline)) static void g15E4Panic(const char *what,uint3
 // 7 ENGINE_FAILURE, 8 ultimo classe<<8|inst, 9 motivo, 10 recuperacoes completas, 11 us da ultima, 12 c000 depois da
 // recarga, 13 contextos re-registrados, 14 reenviados, 15 culpados limpos, 16 BB_START anulados, 17 semaforos anulados,
 // 18 falhas de leitura do anel, 19 timeouts de stamp, 20 bytes do golden RCS, 21 mascara dos golden (bit = classe GuC),
-// 22 RESET_CTL do RCS antes, 23 us do GDRST, 24 ultimo gatilho (1 falha, 2 CAT, 3 timeout, 4 vigia), 25 envios adiados
+// 22 RESET_CTL do RCS antes, 23 us do GDRST, 24 ultimo gatilho (1 falha, 2 CAT, 3 timeout, 4 vigia, 5 GuC sem resposta), 25 envios adiados
 // com o GuC parado, 26 reparos leves, 27 0xC340, 28 0xC050, 29 MODE_IDLE que nao veio (mascara), 30 crash/excecao do GuC,
 // 31 GDRST que nao limpou
 static uint32_t g15E7[32] {};
@@ -4620,7 +4620,7 @@ __attribute__((noreturn,noinline)) static void g15E3Submit(void *,uint32_t uk,co
 // IGHardwareContext::free antes de soltar a LRC) -> invalidateTLB da Apple (MMIO 0xCEE8) + MODE_SET disable/MODE_DONE +
 // DEREGISTER_CONTEXT/DONE (guc_lrc_desc_unpin exige o contexto desligado). LRCA mudou no mesmo hc -> idem antes do novo
 // registro. Tudo sob um IOLock (o submitWorkItem original ja bloqueia com thread_block). Qualquer falha panica com o estado.
-struct G15E4Ctx {uint64_t hc; uint32_t lrc; uint16_t id; uint8_t cls, st; volatile uint32_t *cpu; uint32_t d0;};   // etapa 7: d0 = dw0 do descritor (re-registro); st 5 = a registrar   // st: 0 vazio, 1 registrado, 3 ligado; cpu = LRC
+struct G15E4Ctx {uint64_t hc; uint32_t lrc; uint16_t id; uint8_t cls, st; volatile uint32_t *cpu; uint32_t d0, sh;};   // etapa 7 v2: sh = head da imagem na ultima recuperacao (1 = nenhum)   // etapa 7: d0 = dw0 do descritor (re-registro); st 5 = a registrar   // st: 0 vazio, 1 registrado, 3 ligado; cpu = LRC
 static constexpr uint32_t g15E4TabN=8192, g15E4IdN=4096;
 static G15E4Ctx g15E4Tab[g15E4TabN] {};
 static uint64_t g15E4Ids[g15E4IdN/64] {};
@@ -4645,7 +4645,7 @@ static G15E4Ctx *g15E4Find(uint64_t hc) {
 }
 static G15E4Ctx *g15E4Insert(uint64_t hc) {
  for(uint32_t i=g15E4Home(hc),n=0;n<g15E4TabN;++n,i=(i+1)&(g15E4TabN-1))
-  if(!g15E4Tab[i].st){g15E4Tab[i]=G15E4Ctx{hc,0,0,0,0,nullptr,0};return &g15E4Tab[i];}
+  if(!g15E4Tab[i].st){g15E4Tab[i]=G15E4Ctx{hc,0,0,0,0,nullptr,0,1};return &g15E4Tab[i];}
  return nullptr;
 }
 static void g15E4Erase(G15E4Ctx *e) {   // sondagem linear sem lapide (desloca para tras)
@@ -4712,6 +4712,9 @@ static uint32_t g15E4Send(const uint32_t *a,uint32_t n) {
  uint32_t rs[4] {}, us=0;
  const uint32_t r=g15Ct70Send(a,n,rs,us);
  if(us>g15E4St[13])g15E4St[13]=us;
+ // etapa 7 v2: sem resposta em 1 s ou H2G cheio = GuC parado (R1 15:52: RCS com CAT error, o GuC preso no reset do
+ // motor sem mandar ENGINE_FAILURE) -> recuperacao completa em vez de panic. RESPONSE_FAILURE continua panic.
+ if((r==1 || r==2) && !g15E7HangPanic()){g15E7Dead=1;__atomic_or_fetch(&g15E7Want,0x10U,__ATOMIC_RELAXED);g15E7Kick(0,5);return 0xF0000000U;}
  if((r>>28)!=0xF)g15E4Panic("H2G falhou",a[0],n>1?a[1]:0,r);
  return r;
 }
@@ -4720,6 +4723,7 @@ static void g15E4Fast(const uint32_t *a,uint32_t n) {
  if(g15E7Dead)return;
  const uint32_t f=g15Ct70Put(a,n,2,1000000);
  if(f==0x10002)return;
+ if(f>=0x10000 && !g15E7HangPanic()){g15E7Dead=1;__atomic_or_fetch(&g15E7Want,0x10U,__ATOMIC_RELAXED);g15E7Kick(0,5);return;}
  if(f>=0x10000)g15E4Panic("H2G cheio 1s (FAST)",a[0],n>1?a[1]:0,f);
  const uint32_t k=(g15Ct70FastN++)%32; g15Ct70FastLog[k][0]=f; g15Ct70FastLog[k][1]=a[0]; g15Ct70FastLog[k][2]=n>1?a[1]:0;
  ++g15E4St[22];
@@ -4732,6 +4736,7 @@ static void g15E4Wait(uint32_t action,uint32_t id) {
   if(g15Ct70Want[2] || g15E7Dead)return;
   IODelay(10);
  }
+ if(!g15E7HangPanic()){g15E7Dead=1;__atomic_or_fetch(&g15E7Want,0x10U,__ATOMIC_RELAXED);g15E7Kick(0,5);return;}
  g15E4Panic("G2H nao veio",action,id,0);
 }
 static void g15E4Want(uint32_t action,uint32_t id,uint32_t dw2=~0U) {g15Ct70Want[0]=action;g15Ct70Want[1]=id;g15Ct70Want[3]=dw2;g15Ct70Want[2]=0;}
@@ -5509,6 +5514,7 @@ static void g15E7Fix(G15E4Ctx *e,uint32_t h,bool scrub) {
  if(scrub)g15E7Nop(e,h,t);
 }
 static void g15E7Enable(G15E4Ctx *e) {
+ __atomic_add_fetch(&g15E5PendOn,1,__ATOMIC_RELAXED);   // o MODE_DONE ligado desconta no leitor
  g15E4Want(0x1002,e->id,1); const uint32_t q[3] {0x1001,e->id,1}; g15E4Send(q,3); g15E4Wait(0x1002,e->id); g15E4Want(0,0);
  e->st=3; ++g15E7[14];
 }
@@ -5581,7 +5587,9 @@ static bool g15E7Full() {
  static const uint8_t engCls[4] {0,3,1,2};   // motor -> classe GuC
  const bool on[4] {true,true,(vd&1)!=0,(ve&1)!=0};
  uint32_t head[4] {}, tail[4] {}, ccid[4] {};
- for(int i=0;i<4;++i)if(on[i]){head[i]=r(eb[i]+0x34)&0x1FFFFC;tail[i]=r(eb[i]+0x30)&0x1FFFF8;ccid[i]=r(eb[i]+0x180);}
+ // v2: o contexto no motor pelo RING_START (base+0x38) = CTX_RING_START da imagem (+0x1024); no modo GuC o CCID nao tem a
+ // LRCA (R1 15:52: 0x80)
+ for(int i=0;i<4;++i)if(on[i]){head[i]=r(eb[i]+0x34)&0x1FFFFC;tail[i]=r(eb[i]+0x30)&0x1FFFF8;ccid[i]=r(eb[i]+0x38)&~0xFFFU;}
  g15E7[22]=r(0x20D0);
  uint32_t n=0;
  auto add=[&](uint32_t off,bool masked){if(n<320){g15E7Snaps[n]={off,r(off),masked};++n;}};
@@ -5632,19 +5640,23 @@ static bool g15E7Full() {
   uint32_t ng=0;
   for(uint32_t i=0;i<g15E4TabN;++i) {
    auto &e=g15E4Tab[i]; g15E7G[i]=0; if(!e.st)continue;
-   int eng=-1; for(int j=0;j<4;++j)if(on[j] && (ccid[j]&~0xFFFU) && (ccid[j]>>12)==e.lrc)eng=j;
+   int eng=-1;
+   if(e.cpu){g15E7Flush(e.cpu+0x1000/4,0x40);for(int j=0;j<4;++j)if(on[j] && ccid[j] && head[j]!=tail[j] && (e.cpu[0x1024/4]&~0xFFFU)==ccid[j])eng=j;}
    bool g=false; for(uint32_t k=0;k<nc;++k)if(cat[k]==e.id)g=true;
    if(eng>=0 && (hung&(1U<<eng)))g=true;
    g15E7G[i]=static_cast<uint8_t>((g?1:0)|(eng>=0?2+(eng<<2):0)); if(g)++ng;
   }
-  if(!ng && (hung || (want&0x10))) {   // ninguem no motor: os presos fora dele (semaforo) com trabalho na LRC
-   uint32_t cm=0; for(int j=0;j<4;++j)if(hung&(1U<<j))cm|=1U<<engCls[j];
-   for(uint32_t i=0;i<g15E4TabN;++i) {
-    auto &e=g15E4Tab[i]; if(!e.st || !e.cpu || (cm && !(cm&(1U<<e.cls))))continue;
-    g15E7Flush(e.cpu+0x1000/4,0x40);
-    if((e.cpu[0x1014/4]&0x1FFFFC)!=(e.cpu[0x101C/4]&0x1FFFF8)){g15E7G[i]|=1;++ng;}
-   }
+  // v2: presos fora do motor (ex. semaforo de um processo morto) so sao culpados se continuam com trabalho no MESMO head da
+  // recuperacao anterior (a v1 limpava todo contexto pendente: 34 no R1 de 15:52, inclusive inocentes)
+  for(uint32_t i=0;i<g15E4TabN;++i) {
+   auto &e=g15E4Tab[i]; if(!e.st || !e.cpu || (g15E7G[i]&1))continue;
+   g15E7Flush(e.cpu+0x1000/4,0x40);
+   const uint32_t ih=e.cpu[0x1014/4]&0x1FFFFC;
+   const bool pend=ih!=(e.cpu[0x101C/4]&0x1FFFF8);
+   if(pend && ih==e.sh){g15E7G[i]|=1;++ng;}
+   e.sh=pend?ih:1;
   }
+  (void)engCls;
   for(uint32_t i=0;i<g15E4TabN;++i) {
    auto &e=g15E4Tab[i]; if(!e.st)continue;
    e.st=5; if(!e.cpu)continue;
