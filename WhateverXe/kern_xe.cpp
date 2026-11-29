@@ -4323,13 +4323,23 @@ static uint32_t g15Ct70Ev[8][3] {}, g15Ct70EvN {};   // eventos G2H vistos (hxg0
 static uint32_t g15E3Act[12][2] {}, g15E3ActN {};      // acoes 33 da Apple engolidas pelo stub
 static uint32_t g15E3Seen[4] {};                       // regctb, acoes, submits, -
 // Etapa 4: eventos G2H tratados no leitor. g15Ct70Want = {acao, id, visto}: a espera de MODE_DONE/DEREGISTER_DONE.
-static volatile uint32_t g15Ct70Want[3] {};
-static uint32_t g15E4Ev[8] {};   // total, MODE_DONE, DEREGISTER_DONE, CONTEXT_RESET 0x1008, ENGINE_FAILURE 0x1009, outros, ultimo outro hxg0, dw1
+// Etapa 5: Want[3] = dw2 esperado (estado do MODE_DONE: 1 ligado, 0 desligado; ~0 = qualquer).
+static volatile uint32_t g15Ct70Want[4] {0,0,0,~0U};
+// 0 total, 1 MODE_DONE, 2 DEREGISTER_DONE, 3 CONTEXT_RESET 0x1008, 4 ENGINE_FAILURE 0x1009, 5 outros, 6 ultimo outro hxg0,
+// 7 dw1 | etapa 5: 8 flush do log 0x8003, 9 captura/crash/excecao 0x8002/0x8004/0x8005, 10 ultimo reset id, 11 ultima falha
+// de motor classe, 12 instancia, 13 MODE_DONE ligado, 14 MODE_DONE desligado, 15 ultimo hxg0 de 9
+static uint32_t g15E4Ev[16] {};
+static int32_t g15E5PendOn {};   // MODE_SET enable (FAST) sem MODE_DONE ainda
 static void g15Ct70OnEvent(const uint32_t *msg) {
  const uint32_t a=msg[0]&0xFFFF; auto &e=g15E4Ev; ++e[0];
- if(a==0x1002)++e[1]; else if(a==0x4600)++e[2]; else if(a==0x1008)++e[3]; else if(a==0x1009)++e[4];
+ if(a==0x1002){++e[1];if(msg[2]==1){++e[13];__atomic_sub_fetch(&g15E5PendOn,1,__ATOMIC_RELAXED);}else ++e[14];}
+ else if(a==0x4600)++e[2];
+ else if(a==0x1008){++e[3];e[10]=msg[1];}                       // so registro (recuperacao = etapa 7)
+ else if(a==0x1009){++e[4];e[11]=msg[1];e[12]=msg[2];}
+ else if(a==0x8003)++e[8];                                      // log do GuC pela metade: sem copia (nao ha leitor)
+ else if(a==0x8002 || a==0x8004 || a==0x8005){++e[9];e[15]=msg[0];}
  else {++e[5];e[6]=msg[0];e[7]=msg[1];}
- if(a==g15Ct70Want[0] && msg[1]==g15Ct70Want[1])g15Ct70Want[2]=1;
+ if(a==g15Ct70Want[0] && msg[1]==g15Ct70Want[1] && (g15Ct70Want[3]==~0U || msg[2]==g15Ct70Want[3]))g15Ct70Want[2]=1;
 }
 static uint32_t g15GucMmioSend(const uint32_t *q,uint32_t len,uint32_t &us) {
  auto m=g15HangMmio; uint32_t h=0; us=0;
@@ -4348,8 +4358,12 @@ static bool g15Ct70Up() {
  auto m=g15HangMmio; auto c=g15Guc70CtbVa; auto &u=g15Ct70Up_;
  if(!m || !c)return false;
  auto r=[&](uint32_t a){return *reinterpret_cast<volatile uint32_t *>(m+a);};
- *reinterpret_cast<volatile uint32_t *>(m+0xA188)=0x00010001;   // forcewake GT (fica preso: boot de teste)
- uint32_t fw=0; for(int i=0;i<1000 && !((fw=r(0x130044))&1);++i)IODelay(10);
+ // Etapa 5: forcewake GT so em volta do envio MMIO (SOFT_SCRATCH), num bit proprio (5) para nao mexer no da Apple;
+ // o CTB e a campainha 0x1901F0 nao precisam (como o xe). -wex-g15-guc70-fwpreso volta ao bit 0 preso da etapa 4.
+ const bool fwKeep=checkKernelArgument("-wex-g15-guc70-fwpreso");
+ const uint32_t fwBit=fwKeep?1U:0x20U;
+ *reinterpret_cast<volatile uint32_t *>(m+0xA188)=(fwBit<<16)|fwBit;
+ uint32_t fw=0; for(int i=0;i<1000 && !((fw=r(0x130044))&fwBit);++i)IODelay(10);
  u[1]=fw;
  for(int i=0;i<0x6000/4;++i)c[i]=0;
  for(int i=0;i<0x6000/4;i+=16)g15Clf(c+i);
@@ -4364,44 +4378,90 @@ static bool g15Ct70Up() {
  }
  if(ok){const uint32_t q[2] {0x4509,1};u[8]=g15GucMmioSend(q,2,us);tot+=us;ok=u[8]==0xF0000000U;}
  u[9]=tot; u[0]=ok;
+ if(!fwKeep)*reinterpret_cast<volatile uint32_t *>(m+0xA188)=fwBit<<16;   // solta o forcewake
  IORegistryEntry::getRegistryRoot()->setProperty("G15Ct70Up",u,sizeof(g15Ct70Up_));
  return ok;
 }
+// Etapa 5: flush so das linhas do anel usadas (antes: o buffer inteiro a cada volta da espera = 320 clflush/10 us).
+static void g15ClfRing(volatile uint32_t *b,uint32_t from,uint32_t n,uint32_t SZ) {
+ const uint32_t lines=((from&15U)+n+15U)/16U;
+ for(uint32_t j=0;j<lines && j<=SZ/16;++j)g15Clf(b+(((from&~15U)+16U*j)%SZ));
+ __asm__ volatile("mfence":::"memory");
+}
+__attribute__((noreturn,noinline)) static void g15E4Panic(const char *what,uint32_t v0,uint32_t v1,uint32_t v2);
+// Etapa 5: o leitor roda tambem na interrupcao (handleSoftwareGuCToHostInterrupt), entao a resposta de um REQUEST vai para
+// um slot global (fence pendente) em vez de so para quem chamou. FAST_REQUEST: o GuC so responde em erro
+// (RESPONSE_FAILURE com o fence) -> panic de diagnostico com a acao registrada no envio.
+static IOLock *g15Ct70RxLock {};
+static volatile uint32_t g15Ct70PendFence {0x10000}, g15Ct70RespFence {0x10000};
+static uint32_t g15Ct70RespDw[4] {}, g15Ct70RespN {};
+static uint32_t g15Ct70FastLog[32][3] {}, g15Ct70FastN {};   // fence, hxg0, dw1 dos ultimos FAST_REQUEST
+static uint32_t g15Ct70Rx[6] {};   // leituras com mensagem, mensagens, respostas sem dono, status G2H, maior lote, -
 // Le o G2H (descritor +0x800: head, tail, status; buffer +0x2000, 4096 dw). Mensagem = cabecalho CT (fence 31:16,
-// num_dwords 7:0) + HXG. Resposta com o fence pedido vai para resp (ate 4 dw); eventos (tipo 1) vao para g15Ct70Ev.
+// num_dwords 7:0) + HXG. Eventos (tipo 1) vao para g15Ct70Ev/OnEvent; resposta ao REQUEST pendente vai para o slot.
+// Devolve true se o slot tem a resposta do fence pedido (copiada para resp).
 static bool g15Ct70Recv(uint32_t fence,uint32_t *resp,uint32_t &rn) {
  auto c=g15Guc70CtbVa; volatile uint32_t *d=c+0x800/4, *b=c+0x2000/4; constexpr uint32_t SZ=0x4000/4;
+ if(g15Ct70RxLock)IOLockLock(g15Ct70RxLock);
  g15Clf(d); __asm__ volatile("mfence":::"memory");
- const uint32_t t=d[1]; bool got=false;
- if(t==g15Ct70Head || t>=SZ)return false;
- for(uint32_t i=0;i<SZ;i+=16)g15Clf(b+i);
- __asm__ volatile("mfence":::"memory");
- uint32_t h=g15Ct70Head;
- while(h!=t) {
-  const uint32_t hdr=b[h], n=hdr&0xFF; uint32_t msg[8] {};
-  for(uint32_t i=0;i<n && i<8;++i)msg[i]=b[(h+1+i)%SZ];
-  if(((msg[0]>>28)&7)==1){const uint32_t k=g15Ct70EvN++;if(k<8){g15Ct70Ev[k][0]=msg[0];g15Ct70Ev[k][1]=msg[1];g15Ct70Ev[k][2]=msg[2];}g15Ct70OnEvent(msg);}
-  else if((hdr>>16)==fence && resp){rn=n;for(uint32_t i=0;i<4;++i)resp[i]=msg[i];got=true;}
-  h=(h+1+n)%SZ;
+ const uint32_t t=d[1];
+ if(d[2])g15Ct70Rx[3]=d[2];
+ if(t!=g15Ct70Head && t<SZ) {
+  uint32_t h=g15Ct70Head, nm=0;
+  g15ClfRing(b,h,(t+SZ-h)%SZ,SZ);
+  while(h!=t) {
+   const uint32_t hdr=b[h], n=hdr&0xFF, f=hdr>>16; uint32_t msg[8] {};
+   for(uint32_t i=0;i<n && i<8;++i)msg[i]=b[(h+1+i)%SZ];
+   const uint32_t ty=(msg[0]>>28)&7; ++nm;
+   if(ty==1){const uint32_t k=g15Ct70EvN++;if(k<8){g15Ct70Ev[k][0]=msg[0];g15Ct70Ev[k][1]=msg[1];g15Ct70Ev[k][2]=msg[2];}g15Ct70OnEvent(msg);}
+   else if(f==g15Ct70PendFence){g15Ct70RespN=n;for(uint32_t i=0;i<4;++i)g15Ct70RespDw[i]=msg[i];g15Ct70PendFence=0x10000;
+    __asm__ volatile("":::"memory"); g15Ct70RespFence=f;}
+   else if(ty==6) {   // RESPONSE_FAILURE de um FAST_REQUEST
+    uint32_t act=0,id=0; for(uint32_t k=0;k<32;++k)if(g15Ct70FastLog[k][0]==f){act=g15Ct70FastLog[k][1];id=g15Ct70FastLog[k][2];}
+    g15E4Panic("FAST_REQUEST falhou (fence|acao, id, resposta)",(f<<16)|(act&0xFFFF),id,msg[0]);
+   }
+   else ++g15Ct70Rx[2];
+   h=(h+1+n)%SZ;
+  }
+  g15Ct70Head=h; g15Clf(d); __asm__ volatile("mfence":::"memory"); d[0]=h; g15Clf(d); __asm__ volatile("mfence":::"memory");
+  ++g15Ct70Rx[0]; g15Ct70Rx[1]+=nm; if(nm>g15Ct70Rx[4])g15Ct70Rx[4]=nm;
  }
- g15Ct70Head=h; d[0]=h; g15Clf(d); __asm__ volatile("mfence":::"memory");
+ bool got=false;
+ if(fence<0x10000 && g15Ct70RespFence==fence) {
+  rn=g15Ct70RespN; if(resp)for(uint32_t i=0;i<4;++i)resp[i]=g15Ct70RespDw[i];
+  g15Ct70RespFence=0x10000; got=true;
+ }
+ if(g15Ct70RxLock)IOLockUnlock(g15Ct70RxLock);
  return got;
 }
-// Envia um REQUEST HXG pelo H2G (descritor +0: head do GuC, tail nosso, status; buffer +0x1000, 1024 dw) com creditos
-// (espaco = head - tail - 1) e espera a resposta com o mesmo fence. a[0] = acao|data0<<16, a[1..] = payload.
-// Devolve o dw0 HXG da resposta (0xF... = sucesso, 0xE... = falha) ou 1 sem espaco, 2 timeout.
-static uint32_t g15Ct70Send(const uint32_t *a,uint32_t n,uint32_t *resp,uint32_t &us) {
+// Poe uma mensagem HXG (tipo 0 REQUEST ou 2 FAST_REQUEST) no H2G (descritor +0: head do GuC, tail nosso, status; buffer
+// +0x1000, 1024 dw) com creditos (espaco = head - tail - 1) e toca a campainha. waitUs = quanto esperar por espaco
+// (lendo o G2H enquanto isso). Devolve o fence ou 0x10001 sem espaco.
+static uint32_t g15Ct70Put(const uint32_t *a,uint32_t n,uint32_t type,uint32_t waitUs) {
  auto c=g15Guc70CtbVa; volatile uint32_t *d=c, *b=c+0x1000/4; constexpr uint32_t SZ=0x1000/4;
- g15Clf(d); __asm__ volatile("mfence":::"memory");
- const uint32_t head=d[0], t0=g15Ct70Tail;
- if(((head+SZ-t0-1)%SZ)<n+1)return 1;
+ const uint32_t t0=g15Ct70Tail;
+ for(uint32_t us=0;;us+=10) {
+  g15Clf(d); __asm__ volatile("mfence":::"memory");
+  if(((d[0]+SZ-t0-1)%SZ)>=n+1)break;
+  if(us>=waitUs)return 0x10001;
+  uint32_t dummy[4],rn=0; g15Ct70Recv(0x10000,dummy,rn); IODelay(10);
+ }
  const uint32_t fence=(++g15Ct70Fence)&0xFFFF;
+ if(!type){g15Ct70RespFence=0x10000;g15Ct70PendFence=fence;}
  b[t0]=(fence<<16)|n;
- for(uint32_t i=0;i<n;++i)b[(t0+1+i)%SZ]=a[i];   // HXG REQUEST: origem host, tipo 0
- for(uint32_t i=0;i<SZ;i+=16)g15Clf(b+i);
+ for(uint32_t i=0;i<n;++i)b[(t0+1+i)%SZ]=i?a[i]:((a[0]&0x0FFFFFFFU)|(type<<28));   // origem host (bit 31 = 0)
+ g15ClfRing(b,t0,n+1,SZ);
  g15Ct70Tail=(t0+1+n)%SZ; d[1]=g15Ct70Tail; g15Clf(d); __asm__ volatile("mfence":::"memory");
  *reinterpret_cast<volatile uint32_t *>(g15HangMmio+0x1901F0)=1;
- uint32_t rn=0; us=0;
+ return fence;
+}
+// Envia um REQUEST e espera a resposta com o mesmo fence. a[0] = acao|data0<<16, a[1..] = payload.
+// Devolve o dw0 HXG da resposta (0xF... = sucesso, 0xE... = falha) ou 1 sem espaco, 2 timeout.
+static uint32_t g15Ct70Send(const uint32_t *a,uint32_t n,uint32_t *resp,uint32_t &us) {
+ const uint32_t fence=g15Ct70Put(a,n,0,0);
+ us=0;
+ if(fence>=0x10000)return 1;
+ uint32_t rn=0;
  for(;us<1000000;us+=10){if(g15Ct70Recv(fence,resp,rn))return resp[0];IODelay(10);}
  return 2;
 }
@@ -4473,17 +4533,19 @@ __attribute__((noreturn,noinline)) static void g15E3Submit(void *,uint32_t uk,co
 // IGHardwareContext::free antes de soltar a LRC) -> invalidateTLB da Apple (MMIO 0xCEE8) + MODE_SET disable/MODE_DONE +
 // DEREGISTER_CONTEXT/DONE (guc_lrc_desc_unpin exige o contexto desligado). LRCA mudou no mesmo hc -> idem antes do novo
 // registro. Tudo sob um IOLock (o submitWorkItem original ja bloqueia com thread_block). Qualquer falha panica com o estado.
-struct G15E4Ctx {uint64_t hc; uint32_t lrc; uint16_t id; uint8_t cls, st;};   // st: 0 vazio, 1 registrado, 3 ligado
+struct G15E4Ctx {uint64_t hc; uint32_t lrc; uint16_t id; uint8_t cls, st; volatile uint32_t *cpu;};   // st: 0 vazio, 1 registrado, 3 ligado; cpu = LRC
 static constexpr uint32_t g15E4TabN=8192, g15E4IdN=4096;
 static G15E4Ctx g15E4Tab[g15E4TabN] {};
 static uint64_t g15E4Ids[g15E4IdN/64] {};
 static IOLock *g15E4Lock {};
-static bool g15Guc70E4 {};
+static bool g15Guc70E4 {}, g15E5Req {};
 static void (*g15E4InvTlb)(void *) {};
 // 0 submits, 1 registros, 2 ligados, 3 sched, 4 frees, 5 desregistros, 6 lrca trocada, 7 ativos, 8 max ativos,
 // 9 ultimo dw0, 10 ultimo tail, 11 ultimo cs, 12 ultimo id, 13 us max envio, 14 free sem registro, 15 pid WindowServer,
 // 16 ticks da vigia, 17 submits na ultima vigia, 18 vigias paradas seguidas, 19 classes vistas (bits), 20 ultimo uk
-static uint32_t g15E4St[24] {};
+// etapa 5: 21 interrupcoes G2H, 22 FAST_REQUEST, 23 enables FAST pendentes (agora), 24 isGuCIdle, 25 isGuCIdle = ocupado,
+// 26 isContextIdle, 27 GUC_SG_INTR_ENABLE, 28 GUC_SG_INTR_MASK, 29 FORCEWAKE_ACK_GT, 30 FORCEWAKE_GT, 31 G2H lido pela vigia
+static uint32_t g15E4St[32] {};
 static volatile uint32_t *g15E4LastLrc {};
 static uint64_t g15E4LastHc {};
 static uint32_t g15E4Home(uint64_t hc) {return static_cast<uint32_t>(((hc>>4)*0x9E3779B97F4A7C15ULL)>>51)&(g15E4TabN-1);}
@@ -4496,7 +4558,7 @@ static G15E4Ctx *g15E4Find(uint64_t hc) {
 }
 static G15E4Ctx *g15E4Insert(uint64_t hc) {
  for(uint32_t i=g15E4Home(hc),n=0;n<g15E4TabN;++n,i=(i+1)&(g15E4TabN-1))
-  if(!g15E4Tab[i].st){g15E4Tab[i]=G15E4Ctx{hc,0,0,0,0};return &g15E4Tab[i];}
+  if(!g15E4Tab[i].st){g15E4Tab[i]=G15E4Ctx{hc,0,0,0,0,nullptr};return &g15E4Tab[i];}
  return nullptr;
 }
 static void g15E4Erase(G15E4Ctx *e) {   // sondagem linear sem lapide (desloca para tras)
@@ -4529,15 +4591,18 @@ static int g15E4State(char *out,size_t n) {
  return snprintf(out,n,"sub %u reg %u on %u sched %u free %u dereg %u troca %u ativos %u (max %u) semreg %u | ult d0 %08x tail %x cs %u id %u uk %u "
   "cls %x | lrc h %x t %x st %x ctl %x | ev %u mdone %u ddone %u reset %u engfail %u outros %u (%08x %08x) | usmax %u | "
   "rcs h %x t %x st %x ctl %x els %08x %08x | bcs h %x t %x vcs h %x t %x vecs h %x t %x | descH h %x t %x st %x descG h %x t %x st %x | "
-  "apple33 n %u ult %x:%x | ws %u vig %u | c000 %08x",
+  "apple33 n %u ult %x:%x | ws %u vig %u | c000 %08x | e5 irq %u fast %u pend %d idle %u/%u ctx %u sg %08x/%08x "
+  "rx %u/%u semdono %u st %x lote %u | log %u crash %u (%08x) mdone on %u off %u reset id %x engfail %x:%x",
   s[0],s[1],s[2],s[3],s[4],s[5],s[6],s[7],s[8],s[14],s[9],s[10],s[11],s[12],s[20],s[19],l[0],l[1],l[2],l[3],
   e[0],e[1],e[2],e[3],e[4],e[5],e[6],e[7],s[13],
   r(0x2034),r(0x2030),r(0x2038),r(0x203C),r(0x2234),r(0x2238),r(0x22034),r(0x22030),r(0x1C0034),r(0x1C0030),r(0x1C8034),r(0x1C8030),
-  hH,hT,hS,gH,gT,gS,g15E3ActN,g15E3ActN?a[(g15E3ActN-1)%12][0]:0,g15E3ActN?a[(g15E3ActN-1)%12][1]:0,s[15],s[16],r(0xC000));
+  hH,hT,hS,gH,gT,gS,g15E3ActN,g15E3ActN?a[(g15E3ActN-1)%12][0]:0,g15E3ActN?a[(g15E3ActN-1)%12][1]:0,s[15],s[16],r(0xC000),
+  s[21],s[22],static_cast<int>(g15E5PendOn),s[24],s[25],s[26],r(0x190038),r(0x1900E8),
+  g15Ct70Rx[0],g15Ct70Rx[1],g15Ct70Rx[2],g15Ct70Rx[3],g15Ct70Rx[4],e[8],e[9],e[15],e[13],e[14],e[10],e[11],e[12]);
 }
 __attribute__((noreturn,noinline)) static void g15E4Panic(const char *what,uint32_t v0,uint32_t v1,uint32_t v2) {
- static char msg[1600];
- int k=snprintf(msg,sizeof(msg),"G15 GuC70 etapa4: %s (%08x %08x %08x) | ",what,v0,v1,v2);
+ static char msg[2200];
+ int k=snprintf(msg,sizeof(msg),"G15 GuC70 etapa5: %s (%08x %08x %08x) | ",what,v0,v1,v2);
  if(k>0 && static_cast<size_t>(k)<sizeof(msg))g15E4State(msg+k,sizeof(msg)-k);
  panic("%s",msg);
 }
@@ -4547,6 +4612,13 @@ static uint32_t g15E4Send(const uint32_t *a,uint32_t n) {
  if(us>g15E4St[13])g15E4St[13]=us;
  if((r>>28)!=0xF)g15E4Panic("H2G falhou",a[0],n>1?a[1]:0,r);
  return r;
+}
+// Etapa 5: FAST_REQUEST (como o intel_guc_send_nb): sem esperar resposta; o GuC so responde em erro (panic no leitor).
+static void g15E4Fast(const uint32_t *a,uint32_t n) {
+ const uint32_t f=g15Ct70Put(a,n,2,1000000);
+ if(f>=0x10000)g15E4Panic("H2G cheio 1s (FAST)",a[0],n>1?a[1]:0,f);
+ const uint32_t k=(g15Ct70FastN++)%32; g15Ct70FastLog[k][0]=f; g15Ct70FastLog[k][1]=a[0]; g15Ct70FastLog[k][2]=n>1?a[1]:0;
+ ++g15E4St[22];
 }
 // Espera o evento G2H {acao, id} (g15Ct70Want armado ANTES do envio do pedido).
 static void g15E4Wait(uint32_t action,uint32_t id) {
@@ -4558,10 +4630,10 @@ static void g15E4Wait(uint32_t action,uint32_t id) {
  }
  g15E4Panic("G2H nao veio",action,id,0);
 }
-static void g15E4Want(uint32_t action,uint32_t id) {g15Ct70Want[0]=action;g15Ct70Want[1]=id;g15Ct70Want[2]=0;}
+static void g15E4Want(uint32_t action,uint32_t id,uint32_t dw2=~0U) {g15Ct70Want[0]=action;g15Ct70Want[1]=id;g15Ct70Want[3]=dw2;g15Ct70Want[2]=0;}
 static void g15E4Drop(G15E4Ctx *e) {
  const uint32_t id=e->id;
- if(e->st==3){g15E4Want(0x1002,id);const uint32_t q[3] {0x1001,id,0};g15E4Send(q,3);g15E4Wait(0x1002,id);}
+ if(e->st==3){g15E4Want(0x1002,id,0);const uint32_t q[3] {0x1001,id,0};g15E4Send(q,3);g15E4Wait(0x1002,id);}
  g15E4Want(0x4600,id); const uint32_t q[2] {0x4503,id}; g15E4Send(q,2); g15E4Wait(0x4600,id);
  g15E4Want(0,0);
  if(e->hc==g15E4LastHc){g15E4LastHc=0;g15E4LastLrc=nullptr;}
@@ -4596,13 +4668,19 @@ static uint64_t g15E4Submit(void *,uint32_t uk,const uint32_t *desc,uint32_t cs,
   const uint32_t pol[10] {0x100B,id,(0x2003U<<16)|1,2,(0x2001U<<16)|1,1000,(0x2002U<<16)|1,640000,(0x2005U<<16)|1,0};
   g15E4Send(pol,10);
  }
- s[12]=e->id; g15E4LastHc=key; g15E4LastLrc=lrc;
+ s[12]=e->id; g15E4LastHc=key; g15E4LastLrc=lrc; e->cpu=lrc;
  lrc[0x101C/4]=tail; g15Clf(lrc+0x101C/4); __asm__ volatile("mfence":::"memory");
+ // Etapa 5: MODE_SET enable e SCHED_CONTEXT como FAST_REQUEST (__guc_add_request do i915: o MODE_DONE do enable chega
+ // depois, pelo leitor; o H2G e em ordem, entao um SCHED_CONTEXT logo atras ja vale). -wex-g15-guc70-e4req = REQUEST.
  if(e->st!=3) {
-  g15E4Want(0x1002,e->id); const uint32_t q[3] {0x1001,e->id,1}; g15E4Send(q,3); g15E4Wait(0x1002,e->id); g15E4Want(0,0);
+  const uint32_t q[3] {0x1001,e->id,1};
+  if(g15E5Req){g15E4Want(0x1002,e->id,1);g15E4Send(q,3);g15E4Wait(0x1002,e->id);g15E4Want(0,0);}
+  else {__atomic_add_fetch(&g15E5PendOn,1,__ATOMIC_RELAXED);g15E4Fast(q,3);}
   e->st=3; ++s[2];
  } else {
-  const uint32_t q[2] {0x1000,e->id}; g15E4Send(q,2); ++s[3];
+  const uint32_t q[2] {0x1000,e->id};
+  if(g15E5Req)g15E4Send(q,2); else g15E4Fast(q,2);
+  ++s[3];
  }
  IOLockUnlock(g15E4Lock);
  return 1;
@@ -4616,6 +4694,41 @@ static void g15E4Free(void *sched,const uint8_t *hc) {
  if(auto e=g15E4Find(reinterpret_cast<uint64_t>(hc)))g15E4Drop(e); else ++g15E4St[14];
  IOLockUnlock(g15E4Lock);
 }
+// Etapa 5: interrupcao GuC->host. A Apple ja liga o GUC2HOST no hardware (IGInterruptBridge::enableInterrupts grava
+// GUC_SG_INTR_ENABLE 0x190038 = 0x80400000, MASK 0x1900E8 = 0) e a ponte entrega o bit 15 da identidade do GuC (DW0 bit 25)
+// como 'igih' (indice 45) -> handleHardwareGuCToHostInterrupt -> interruptOccurred -> handleSoftwareGuCToHostInterrupt
+// (0x22464) no workloop. Patch na entrada: le o G2H 70 (o original lia o CTB 33 e o log 33).
+static void g15E5Irq(void *,void *,int) {
+ ++g15E4St[21];
+ if(!g15Ct70Up_[0])return;   // CTB 70 ainda nao subiu
+ uint32_t dummy[4],rn=0; g15Ct70Recv(0x10000,dummy,rn);
+}
+// Etapa 5: isGuCIdle/isContextIdle. No 33 liam a WQ da Apple e o process desc (+0x5a78) que o GuC 70 nao escreve (davam
+// "ocioso" sempre). No 70: ocioso = em todo contexto ligado o head salvo na LRC (+0x1014) alcancou o tail (+0x101C) e o
+// head vivo dos aneis RCS/BCS/VCS/VECS = tail. Sem bloquear: lock ocupado -> "ocupado" (o waitForGpuIdle tenta de novo).
+static bool g15E5Idle() {
+ auto &s=g15E4St;
+ if(!g15E4Lock || !IOLockTryLock(g15E4Lock)){++s[25];return false;}
+ bool idle=true;
+ for(uint32_t i=0,n=0;i<g15E4TabN && n<s[7] && idle;++i) {
+  auto &e=g15E4Tab[i]; if(!e.st)continue; ++n;
+  if(e.st!=3 || !e.cpu)continue;
+  g15Clf(e.cpu+0x1000/4); __asm__ volatile("mfence":::"memory");
+  if((e.cpu[0x1014/4]&0x1FFFFC)!=(e.cpu[0x101C/4]&0x1FFFF8))idle=false;
+ }
+ IOLockUnlock(g15E4Lock);
+ if(idle && g15HangMmio) {
+  static const uint32_t rings[4] {0x2000,0x22000,0x1C0000,0x1C8000};
+  for(auto rb:rings) {
+   const uint32_t h=*reinterpret_cast<volatile uint32_t *>(g15HangMmio+rb+0x34), t=*reinterpret_cast<volatile uint32_t *>(g15HangMmio+rb+0x30);
+   if((h&0x1FFFFC)!=(t&0x1FFFF8)){idle=false;break;}
+  }
+ }
+ if(!idle)++s[25];
+ return idle;
+}
+static bool g15E5GucIdle(void *) {++g15E4St[24];return g15E5Idle();}
+static bool g15E5CtxIdle(void *,uint32_t) {++g15E4St[26];return g15E5Idle();}
 // Vigia da etapa 4 (a cada 10 s depois dos 25 s): publica G15Guc70E4 e panica com o estado se o 1o envio nao veio,
 // se o envio parou com trabalho pendente no RCS por 30 s, ou se o WindowServer nao subiu em ~3 min.
 static uintptr_t g15E4ProcName {};
@@ -4629,8 +4742,14 @@ static bool g15E4Tick() {
    if(!strcmp(nm,"WindowServer"))s[15]=pid;
   }
  }
+ {   // etapa 5: G2H tambem pela vigia (conta se havia algo que a interrupcao nao leu)
+  const uint32_t before=g15Ct70Rx[1]; uint32_t dummy[4],rn=0; g15Ct70Recv(0x10000,dummy,rn);
+  if(g15Ct70Rx[1]!=before)++s[31];
+ }
+ s[23]=static_cast<uint32_t>(g15E5PendOn); s[27]=r(0x190038); s[28]=r(0x1900E8); s[29]=r(0x130044); s[30]=r(0xA188);
  IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70E4St",s,sizeof(g15E4St));
  IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70E4Ev",g15E4Ev,sizeof(g15E4Ev));
+ IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70E5Rx",g15Ct70Rx,sizeof(g15Ct70Rx));
  if(!s[0])g15E4Panic("vigia: nenhum submit",s[16],0,0);
  const bool pend=(r(0x2034)&0x1FFFFC)!=(r(0x2030)&0x1FFFF8);
  if(s[0]==s[17] && pend)++s[18]; else s[18]=0;
@@ -4656,23 +4775,35 @@ static void g15E3Install(KernelPatcher &patcher,mach_vm_address_t address,size_t
  static const uint8_t pMmio[12] {0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54};  // 0x2265a
  static const uint8_t pSub[12] {0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54};   // 0x21baa
  static const uint8_t pCln[12] {0x55,0x48,0x89,0xe5,0x41,0x56,0x53,0x48,0x89,0xf3,0x49,0x89};   // 0x1e126
+ static const uint8_t pIrq[12] {0x55,0x48,0x89,0xe5,0x41,0x56,0x53,0x48,0x83,0xec,0x20,0x49};   // 0x22464 handleSoftwareGuCToHostInterrupt
+ static const uint8_t pGIdl[12] {0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x53,0x50,0x41,0xb6};  // 0x22382 isGuCIdle
+ static const uint8_t pCIdl[12] {0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54};  // 0x21b2c isContextIdle
  // etapa 4 (padrao): envio 70 definitivo + DEREGISTER no cleanupSharedPrivateData; -wex-g15-guc70-e3 = teste da etapa 3
  const bool e4=!checkKernelArgument("-wex-g15-guc70-e3");
  if(e4) {
   if(!g15E4Lock)g15E4Lock=IOLockAlloc();
+  if(!g15Ct70RxLock)g15Ct70RxLock=IOLockAlloc();
+  g15E5Req=checkKernelArgument("-wex-g15-guc70-e4req");
   g15E4InvTlb=reinterpret_cast<void (*)(void *)>(patcher.solveSymbol<mach_vm_address_t>(kextIntelTGL.loadIndex,
    "__ZN13IGHardwareGuC13invalidateTLBEv",address,size)); patcher.clearError();
   g15E4ProcName=patcher.solveSymbol(KernelPatcher::KernelID,"_proc_name"); patcher.clearError();
  }
- const bool e4ok=!e4 || (g15E4Lock && g15E4InvTlb==reinterpret_cast<void (*)(void *)>(address+0x20b0a));
+ const bool e4ok=!e4 || (g15E4Lock && g15Ct70RxLock && g15E4InvTlb==reinterpret_cast<void (*)(void *)>(address+0x20b0a));
  const char *st[5] {
   g15E3Entry(patcher,address,size,0x203e6,pCtb,reinterpret_cast<const void *>(g15E3RegCtb)),
   g15E3Entry(patcher,address,size,0x21810,pAct,reinterpret_cast<const void *>(g15E3Action)),
   g15E3Entry(patcher,address,size,0x2265a,pMmio,reinterpret_cast<const void *>(g15E3Action)),
   e4ok?g15E3Entry(patcher,address,size,0x21baa,pSub,e4?reinterpret_cast<const void *>(g15E4Submit):reinterpret_cast<const void *>(g15E3Submit)):"NoE4",
   !e4?"-":e4ok?g15E3Entry(patcher,address,size,0x1e126,pCln,reinterpret_cast<const void *>(g15E4Free)):"NoE4"};
- static char s[128]; snprintf(s,sizeof(s),"%s regctb %s acao %s mmio %s submit %s cleanup %s ps %d",e4?"e4":"e3",
-  st[0],st[1],st[2],st[3],st[4],g15E4ProcName?1:0);
+ // etapa 5: interrupcao G2H e isGuCIdle/isContextIdle do 70 (-wex-g15-guc70-noirq / -noidle desligam)
+ const bool e5irq=e4 && e4ok && !checkKernelArgument("-wex-g15-guc70-noirq");
+ const bool e5idle=e4 && e4ok && !checkKernelArgument("-wex-g15-guc70-noidle");
+ const char *s5[3] {
+  e5irq?g15E3Entry(patcher,address,size,0x22464,pIrq,reinterpret_cast<const void *>(g15E5Irq)):"-",
+  e5idle?g15E3Entry(patcher,address,size,0x22382,pGIdl,reinterpret_cast<const void *>(g15E5GucIdle)):"-",
+  e5idle?g15E3Entry(patcher,address,size,0x21b2c,pCIdl,reinterpret_cast<const void *>(g15E5CtxIdle)):"-"};
+ static char s[224]; snprintf(s,sizeof(s),"%s regctb %s acao %s mmio %s submit %s cleanup %s ps %d | e5 irq %s gucidle %s ctxidle %s %s",
+  e4?"e4":"e3",st[0],st[1],st[2],st[3],st[4],g15E4ProcName?1:0,s5[0],s5[1],s5[2],g15E5Req?"req":"fast");
  g15Guc70E3=!strcmp(st[0],"Ready") && !strcmp(st[1],"Ready") && !strcmp(st[2],"Ready") && !strcmp(st[3],"Ready") &&
   (!e4 || !strcmp(st[4],"Ready"));
  g15Guc70E4=e4 && g15Guc70E3;
