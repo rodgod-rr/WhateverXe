@@ -4339,12 +4339,18 @@ static volatile uint32_t g15Ct70Want[4] {0,0,0,~0U};
 // de motor classe, 12 instancia, 13 MODE_DONE ligado, 14 MODE_DONE desligado, 15 ultimo hxg0 de 9
 static uint32_t g15E4Ev[16] {};
 static int32_t g15E5PendOn {};   // MODE_SET enable (FAST) sem MODE_DONE ainda
+__attribute__((noreturn,noinline)) static void g15E4Panic(const char *what,uint32_t v0,uint32_t v1,uint32_t v2);
 static void g15Ct70OnEvent(const uint32_t *msg) {
  const uint32_t a=msg[0]&0xFFFF; auto &e=g15E4Ev; ++e[0];
  if(a==0x1002){++e[1];if(msg[2]==1){++e[13];__atomic_sub_fetch(&g15E5PendOn,1,__ATOMIC_RELAXED);}else ++e[14];}
  else if(a==0x4600)++e[2];
  else if(a==0x1008){++e[3];e[10]=msg[1];}                       // so registro (recuperacao = etapa 7)
- else if(a==0x1009){++e[4];e[11]=msg[1];e[12]=msg[2];}
+ else if(a==0x1009) {
+  ++e[4];e[11]=msg[1];e[12]=msg[2];g15E6[11]=msg[3];
+  // Etapa 6 v2: o reset do motor falhou no GuC (payload: classe, instancia, motivo; i915 intel_guc_engine_failure_process_msg).
+  // Panica ja, com o estado do momento (a v1 so via isso depois, no timeout de stamp). -wex-g15-sched4-hangok so registra.
+  if(!checkKernelArgument("-wex-g15-sched4-hangok"))g15E4Panic("ENGINE_FAILURE do GuC (classe, instancia, motivo)",msg[1],msg[2],msg[3]);
+ }
  else if(a==0x8003)++e[8];                                      // log do GuC pela metade: sem copia (nao ha leitor)
  else if(a==0x8002 || a==0x8004 || a==0x8005){++e[9];e[15]=msg[0];}
  else {++e[5];e[6]=msg[0];e[7]=msg[1];}
@@ -4633,6 +4639,14 @@ __attribute__((noreturn,noinline)) static void g15E4Panic(const char *what,uint3
  static char msg[2200];
  int k=snprintf(msg,sizeof(msg),"G15 GuC70 etapa5: %s (%08x %08x %08x) | ",what,v0,v1,v2);
  if(k>0 && static_cast<size_t>(k)<sizeof(msg))g15E4State(msg+k,sizeof(msg)-k);
+ // Etapa 6 v2: reset (GDRST, RESET_CTL dos motores), VCS e o ultimo FAST_REQUEST (acao, id)
+ if(auto m=g15HangMmio) {
+  auto r=[&](uint32_t a){return *reinterpret_cast<volatile uint32_t *>(m+a);};
+  const size_t L=strnlen(msg,sizeof(msg)); const uint32_t fi=(g15Ct70FastN+31)%32;
+  if(L+200<sizeof(msg))snprintf(msg+L,sizeof(msg)-L," | e6 gdrst %08x rstctl rcs %08x bcs %08x vcs %08x | vcs ipehr %08x ctl %08x | "
+   "ultfast %08x %08x | efmotivo %08x",r(0x941C),r(0x20D0),r(0x220D0),r(0x1C00D0),r(0x1C0068),r(0x1C003C),
+   g15Ct70FastLog[fi][1],g15Ct70FastLog[fi][2],g15E6[11]);
+ }
  panic("%s",msg);
 }
 static uint32_t g15E4Send(const uint32_t *a,uint32_t n) {
@@ -5148,7 +5162,7 @@ static void *g15Ads70Buf {};
 // (MCR). Lista ordenada por offset, como o i915. -wex-g15-guc70-noregset deixa os regsets vazios (etapas 1-5).
 struct G15GucMmioReg70 {uint32_t offset, value, flags, mask;} __attribute__((packed));
 // 0 total, 1 RCS, 2 BCS, 3 VCS, 4 VECS, 5 flags de steering, 6 0x913C, 7 0x20E0 no batch de contexto, 8 resposta da politica
-// global (UPDATE_SCHEDULING_POLICIES_KLV), 9 us da resposta, 10 ligado (regset), 11 - | g15E6: definido no topo
+// global (UPDATE_SCHEDULING_POLICIES_KLV), 9 us da resposta, 10 ligado (regset), 11 motivo do ultimo ENGINE_FAILURE | g15E6: definido no topo
 static uint32_t g15E6Regset(G15GucMmioReg70 *out,uint32_t base,bool rcs,uint32_t steer) {
  G15GucMmioReg70 t[80]; uint32_t n=0;
  auto add=[&](uint32_t off,bool masked,bool mcr) {
