@@ -4370,8 +4370,12 @@ __attribute__((noreturn,noinline)) static void g15E4Panic(const char *what,uint3
 // 18 falhas de leitura do anel, 19 timeouts de stamp, 20 bytes do golden RCS, 21 mascara dos golden (bit = classe GuC),
 // 22 RESET_CTL do RCS antes, 23 us do GDRST, 24 ultimo gatilho (1 falha, 2 CAT, 3 timeout, 4 vigia, 5 GuC sem resposta), 25 envios adiados
 // com o GuC parado, 26 reparos leves, 27 0xC340, 28 0xC050, 29 MODE_IDLE que nao veio (mascara), 30 crash/excecao do GuC,
-// 31 GDRST que nao limpou
-static uint32_t g15E7[32] {};
+// 31 GDRST que nao limpou | v3: 32 chutes pedidos, 33 contextos desligados/religados no chute, 34 semaforos pulados no
+// chute, 35 chutados fora de semaforo, 36 stamps orfaos concluidos, 37 tipo do ultimo timeout (IGHwCsType)
+static uint32_t g15E7[40] {};
+static volatile uint32_t g15E7KickCls {};
+static const uint8_t *g15E7Lut {}, *g15E7LutSci {};
+static mach_vm_address_t g15E7SigStamp {}, g15E7GetStamps {};
 static volatile uint32_t g15E7Dead {}, g15E7Busy {}, g15E7Want {};   // GuC parado; recuperacao em curso; motores pedidos
 static uint32_t g15E7RstQ[16] {}; static volatile uint32_t g15E7RstN {};
 static uint32_t g15E7Cat[4] {}; static volatile uint32_t g15E7CatN {};
@@ -5471,14 +5475,18 @@ static void g15E7Golden() {
 // de cada batch continuam e os pedidos aparecem concluidos. Anel = *(*(hc+0xb0)+0x80) (IGHardwareRingBuffer -> buffer
 // compartilhado, CPU em +0x38), tamanho accel+0x119c << 10 (getRingBufferSize). Leitura por comando (MI: opcode < 0x10 = 1
 // dw, senao len 7:0 + 2; tipos 2 e 3: len 7:0 + 2); comando estranho para a leitura (g15E7[18]).
-static void g15E7Nop(const G15E4Ctx *e,uint32_t h,uint32_t t) {
+static volatile uint32_t *g15E7Ring(const G15E4Ctx *e,uint32_t &sz) {
  auto hc=reinterpret_cast<uint8_t *>(e->hc);
  auto rb=*reinterpret_cast<uint8_t **>(hc+0xb0);
  auto mb=rb?*reinterpret_cast<uint8_t **>(rb+0x80):nullptr;
  auto ring=mb?*reinterpret_cast<volatile uint32_t **>(mb+0x38):nullptr;
  auto accel=*reinterpret_cast<uint8_t **>(hc+0x50);
- const uint32_t sz=accel?(*reinterpret_cast<uint32_t *>(accel+0x119c))<<10:0;
- if(!ring || (reinterpret_cast<uint64_t>(ring)>>47)!=0x1FFFF || sz<0x1000 || sz>0x200000 || (sz&(sz-1))){++g15E7[18];return;}
+ sz=accel?(*reinterpret_cast<uint32_t *>(accel+0x119c))<<10:0;
+ if(!ring || (reinterpret_cast<uint64_t>(ring)>>47)!=0x1FFFF || sz<0x1000 || sz>0x200000 || (sz&(sz-1))){++g15E7[18];return nullptr;}
+ return ring;
+}
+static void g15E7Nop(const G15E4Ctx *e,uint32_t h,uint32_t t) {
+ uint32_t sz=0; auto ring=g15E7Ring(e,sz); if(!ring)return;
  uint32_t p=(h&0x1FFFFC)&(sz-1); const uint32_t end=(t&0x1FFFF8)&(sz-1);
  uint32_t rem=(end+sz-p)&(sz-1);
  auto fl=[&](uint32_t a,uint32_t n){for(uint32_t o=0;o<n+64;o+=64)g15Clf(reinterpret_cast<volatile uint8_t *>(ring)+(((a&~63U)+o)&(sz-1)));__asm__ volatile("mfence":::"memory");};
@@ -5530,6 +5538,64 @@ static uint32_t g15E7Light(uint32_t id) {
  g15E7Fix(e,h,true);
  if((h&0x1FFFFC)!=(e->cpu[0x101C/4]&0x1FFFF8) && e->st==1)g15E7Enable(e);
  return 1;
+}
+// v3 (R1 16:06: os 3 motores parados em MI_SEMAPHORE_WAIT esperando stamps de processos mortos pelo kill -9; cada
+// GDRST resolvia um pedaco e voltava, ate o freio de 6 em 60 s): chute sem GDRST nos contextos com trabalho da classe do
+// stamp que estourou. MODE_SET disable (o GuC tira o contexto do motor e salva a imagem), se o head salvo esta num
+// MI_SEMAPHORE_WAIT anula so esse comando, MODE_SET enable. Contexto que nao sai do motor = o GuC reseta (CONTEXT_RESET).
+static void g15E7KickRun(uint32_t kc) {
+ for(uint32_t i=0;i<g15E4TabN && !g15E7Dead;++i) {
+  auto &e=g15E4Tab[i];
+  if(e.st!=3 || !e.cpu || !(kc&(1U<<e.cls)))continue;
+  g15E7Flush(e.cpu+0x1000/4,0x40);
+  if((e.cpu[0x1014/4]&0x1FFFFC)==(e.cpu[0x101C/4]&0x1FFFF8))continue;
+  g15E4Want(0x1002,e.id,0); const uint32_t q[3] {0x1001,e.id,0}; g15E4Send(q,3); g15E4Wait(0x1002,e.id); g15E4Want(0,0);
+  if(g15E7Dead)break;
+  e.st=1; ++g15E7[33];
+  g15E7Flush(e.cpu+0x1000/4,0x40);
+  const uint32_t h=e.cpu[0x1014/4]&0x1FFFFC, t=e.cpu[0x101C/4]&0x1FFFF8;
+  uint32_t sz=0; auto ring=g15E7Ring(&e,sz);
+  if(ring && h!=t) {
+   const uint32_t p=h&(sz-1); g15Clf(ring+p/4); __asm__ volatile("mfence":::"memory");
+   const uint32_t d=ring[p/4];
+   if((d>>29)==0 && ((d>>23)&0x3F)==0x1C) {
+    const uint32_t len=(d&0xFF)+2;
+    for(uint32_t k=0;k<len;++k){ring[((p+4*k)&(sz-1))/4]=0;g15Clf(ring+((p+4*k)&(sz-1))/4);}
+    __asm__ volatile("mfence":::"memory"); ++g15E7[34];
+   } else ++g15E7[35];
+  }
+  if(h!=t)g15E7Enable(&e);
+ }
+}
+// Alguma LRC da classe GuC com trabalho pendente? (sem a trava: devolve true)
+static bool g15E7ClassPending(uint32_t gc) {
+ if(!g15E4Lock || !IOLockTryLock(g15E4Lock))return true;
+ bool pend=false;
+ for(uint32_t i=0;i<g15E4TabN && !pend;++i) {
+  auto &e=g15E4Tab[i]; if(!e.st || !e.cpu || e.cls!=gc)continue;
+  g15E7Flush(e.cpu+0x1000/4,0x40);
+  pend=(e.cpu[0x1014/4]&0x1FFFFC)!=(e.cpu[0x101C/4]&0x1FFFF8);
+ }
+ IOLockUnlock(g15E4Lock);
+ return pend;
+}
+// Stamp orfao (o produtor morreu e nenhuma LRC da classe tem trabalho): conclui como o stampban do host (27/11):
+// slot = enviado, sfence, IntelAccelerator::signalStampUpdate. IOAccelEventMachineFast2 487.4.4: enviado = *(em+0xFC+idx*24),
+// slot = (*(em+0x28))[idx]. Tambem solta os MI_SEMAPHORE_WAIT da GPU que leem esse slot.
+static bool g15E7StampDone(void *em,uint32_t idx) {
+ if(!g15E7SigStamp || !em || idx>=64)return false;
+ auto m=static_cast<uint8_t *>(em); auto accel=*reinterpret_cast<uint8_t **>(m+0x10); if(!accel)return false;
+ const int32_t lo=*reinterpret_cast<int32_t *>(accel+0x11A0),hi=*reinterpret_cast<int32_t *>(accel+0x11A4);
+ if(lo<=static_cast<int32_t>(idx) && static_cast<int32_t>(idx)<=hi)return false;   // stamps do display
+ const uint32_t sent=*reinterpret_cast<volatile uint32_t *>(m+0xFC+static_cast<size_t>(idx)*24);
+ auto slots=*reinterpret_cast<volatile uint32_t *volatile **>(m+0x28);
+ volatile uint32_t *slot=slots?slots[idx]:nullptr;
+ if(!slot)return false;
+ *slot=sent; __asm__ volatile("sfence":::"memory");
+ const uint64_t mask=1ULL<<idx;
+ reinterpret_cast<void (*)(void *,const uint64_t *)>(g15E7SigStamp)(accel,&mask);
+ ++g15E7[36];
+ return true;
 }
 // Recarga do GuC 70 depois do GDRST do GuC: a sequencia do IGHardwareGuC::loadGuCBinary (16.0.0, 0x20196-0x20325) com o
 // firmware do buffer proprio. WOPCM (0xC340/0xC050) so se destravou (os valores do boot ficam em g15E7[27..28]).
@@ -5693,6 +5759,8 @@ static void g15E7Fire(thread_call_param_t,thread_call_param_t) {
  bool full=g15E7Dead || g15E7Want;
  uint32_t light=0;
  if(!full) {
+  const uint32_t kc=__atomic_exchange_n(&g15E7KickCls,0,__ATOMIC_RELAXED);
+  if(kc)g15E7KickRun(kc);
   const uint32_t n=__atomic_exchange_n(&g15E7RstN,0,__ATOMIC_RELAXED);
   for(uint32_t k=0;k<n && k<16;++k)light+=g15E7Light(g15E7RstQ[k]);
   if(light)catDone=g15E7CatN;   // o GuC resetou o contexto do CAT error sozinho
@@ -5757,7 +5825,23 @@ static uint64_t g15EvtTimeoutWrap(void *self,uint64_t idx,uint64_t c,uint64_t d,
    static uint64_t lastT[64] {}; static uint32_t cnt[64] {};
    const uint32_t i=static_cast<uint32_t>(idx)&63; uint64_t now=0; absolutetime_to_nanoseconds(mach_absolute_time(),&now);
    cnt[i]=(lastT[i] && now-lastT[i]<30000000000ULL)?cnt[i]+1:1; lastT[i]=now; ++g15E7[19];
-   if(cnt[i]>=2 && !g15E7Busy){cnt[i]=0;__atomic_or_fetch(&g15E7Want,0x10U,__ATOMIC_RELAXED);g15E7Kick(0,3);}
+   // v3: 2o timeout = chute leve na classe do stamp; 3o = stamp orfao concluido (nenhuma LRC da classe pendente) ou
+   // recuperacao completa
+   uint32_t gc=0xFF;
+   if(g15E7Lut && g15E7LutSci) {
+    auto accel=*reinterpret_cast<uint8_t **>(static_cast<uint8_t *>(self)+0x10);
+    if(accel) {
+     const uint64_t fl=*reinterpret_cast<uint64_t *>(accel+0x1190);
+     const uint32_t ty=((fl&0x18000)?g15E7LutSci:g15E7Lut)[i]; g15E7[37]=ty;
+     static const uint8_t cls[6] {0,4,3,1,5,2}; if(ty<6)gc=cls[ty];
+    }
+   }
+   if(cnt[i]==2 && gc<4 && !g15E7Busy){++g15E7[32];__atomic_or_fetch(&g15E7KickCls,1U<<gc,__ATOMIC_RELAXED);g15E7Kick(0,6);}
+   else if(cnt[i]>=3 && !g15E7Busy) {
+    cnt[i]=0;
+    if(!(gc<4 && !g15E7ClassPending(gc) && g15E7StampDone(self,i)))
+     {__atomic_or_fetch(&g15E7Want,0x10U,__ATOMIC_RELAXED);g15E7Kick(0,3);}
+   }
    return reinterpret_cast<uint64_t(*)(void *,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t)>(g15EvtTimeoutOrg)(self,idx,c,d,e,f);
   }
   if(!checkKernelArgument("-wex-g15-sched4-hangok"))
@@ -5849,6 +5933,15 @@ __attribute__((noinline)) static void g15Sched4Diag(KernelPatcher &patcher,size_
   g15AccelTransferOwn=reinterpret_cast<decltype(g15AccelTransferOwn)>(patcher.solveSymbol<mach_vm_address_t>(index,
    "__ZN16IntelAccelerator17transferOwnershipEPK20IGSharedMappedBufferi",address,size));patcher.clearError();
   const char *g70=g15Guc70Swap(patcher,address,size);
+  { // etapa 7 v3: tabelas indice -> motor do eventTimeout (os dois LEA, como o stampban) e signalStampUpdate
+   const auto et=patcher.solveSymbol<mach_vm_address_t>(index,"__ZN19IGAccelEventMachine12eventTimeoutEi",address,size);patcher.clearError();
+   g15E7SigStamp=patcher.solveSymbol<mach_vm_address_t>(index,"__ZN16IntelAccelerator17signalStampUpdateERK8IGBitSetILm64EE",address,size);patcher.clearError();
+   g15E7GetStamps=patcher.solveSymbol<mach_vm_address_t>(index,"__ZNK11IGAccelTask9getStampsEv",address,size);patcher.clearError();
+   auto q=reinterpret_cast<const uint8_t *>(et);
+   if(et && q[0x3B]==0x48 && q[0x3C]==0x8D && q[0x3D]==0x35 && q[0x45]==0x48 && q[0x46]==0x8D && q[0x47]==0x1D) {
+    int32_t r1,r2; memcpy(&r1,q+0x3E,4); memcpy(&r2,q+0x48,4); g15E7LutSci=q+0x42+r1; g15E7Lut=q+0x4C+r2;
+   }
+  }
   IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70",g70);
   SYSLOG("igfx","G15 GuC 70: %s",g70);
   // v2 (29/11): o panic do READY ia pelo rastro do loadGuCBinary, mas no 1o boot o Lilu ficou sem memoria de trampolim
