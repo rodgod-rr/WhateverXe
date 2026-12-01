@@ -6223,6 +6223,14 @@ static uint64_t g15G70DidWake(void *acc) {
  const uint64_t r=reinterpret_cast<uint64_t (*)(void *)>(g15G70OrgWake)(acc);
  g15E8OnWake(); return r;
 }
+// v5 v2: definida aqui, no mesmo namespace da declaracao (a 1a v5 deixou o simbolo indefinido e o OpenCore descartou o kext)
+static bool g15G70RouteSleep(KernelPatcher &patcher,mach_vm_address_t address,size_t size) {
+ if(g15G70OrgWake)return true;   // no modo 70 o gancho do host (installTGLCSB12) nao e instalado
+ KernelPatcher::RouteRequest r[] {{"__ZN16IntelAccelerator15systemWillSleepEv",g15G70WillSleep,g15G70OrgWill},
+  {"__ZN16IntelAccelerator13systemDidWakeEv",g15G70DidWake,g15G70OrgWake}};
+ const bool ok=patcher.routeMultiple(kextIntelTGL.loadIndex,r,2,address,size); patcher.clearError();
+ return ok;
+}
 
 // Agenda: G2H, timeout de stamp e vigia chamam g15E7Kick; roda sob o g15E4Lock (o envio da Apple espera). Laco: 6
 // recuperacoes completas em 60 s = panic com o estado (nao converge).
@@ -19012,13 +19020,6 @@ bool tglCSBSerialize(void *,void *,OSSerialize *serializer) {
 // de status da GPU invalida; para saber a ordem real, contam-se systemWillSleep/systemDidWake do IntelAccelerator,
 // o resetOnWake e os eventos de CSB desde o ultimo "vai dormir", e o panic sai com esses numeros (o que sobrevive).
 static mach_vm_address_t g15OrgWillSleep=0,g15OrgDidWake=0;
-static bool g15G70RouteSleep(KernelPatcher &patcher,mach_vm_address_t address,size_t size) {   // etapa 8 v5 (ver g15E8OnWake)
- if(g15OrgDidWake || g15G70OrgWake)return true;
- KernelPatcher::RouteRequest r[] {{"__ZN16IntelAccelerator15systemWillSleepEv",g15G70WillSleep,g15G70OrgWill},
-  {"__ZN16IntelAccelerator13systemDidWakeEv",g15G70DidWake,g15G70OrgWake}};
- const bool ok=patcher.routeMultiple(kextIntelTGL.loadIndex,r,2,address,size); patcher.clearError();
- return ok;
-}
 static volatile uint32_t g15GpuAsleep=0;  // bit por motor (indice de tglCSBEngines)
 static volatile uint64_t g15CSBDropped=0,g15CSBStale=0,g15CSBFixed=0;
 static uint32_t g15StaleLog[8][8];static volatile uint32_t g15StaleN=0;
