@@ -4406,7 +4406,8 @@ static bool g15E7HangPanic() {static int v=-1;if(v<0)v=checkKernelArgument("-wex
 // (WindowServer), 8 ENGINE_FAILURE classe, 9 IPEHR, 10 RESET_CTL, 11 RING_CTL (bit 10 = semaforo), 12 ACTHD, 13 MI_MODE,
 // 14 0xCEC4, 15 MI_ARB_OFF vistos nos aneis anulados, 16 maior contagem de culpa, 17 systemDidWake, 18 c000 no
 // despertar, 19 H2G head no despertar, 20 H2G tail no despertar, 21 stamps sinalizados, 22 culpa do ultimo banido,
-// 23 desregistros pendentes com outro dono do stamp, 24 enderecos de semaforo coletados, 25 semaforos de outros anulados
+// 23 v2: conclusoes limitadas pelo stamp pendente de outro contexto do indice, 24 enderecos de semaforo coletados,
+// 25 semaforos de outros anulados, 26 v2: pendentes sem escrita de stamp no anel, 27 v2: ultimo avanco do slot
 static uint32_t g15E8[28] {};
 static uintptr_t g15E4SelfPid {};
 static void *g15E8WsTask {};
@@ -5785,21 +5786,8 @@ static bool g15E8Pending(const G15E4Ctx *e) {
 static void *g15E8TaskOf(const G15E4Ctx *e) {
  auto hc=reinterpret_cast<const uint8_t *>(e->hc); return hc?*reinterpret_cast<void *const *>(hc+0x58):nullptr;
 }
-// slot = enviado (so a memoria: ja solta os MI_SEMAPHORE_WAIT da GPU que leem o slot); o signalStampUpdate (a Apple ve o
-// stamp concluido) fica para o g15E8Signal, no workloop do acelerador e fora do g15E4Lock (o sinal pode gerar envios).
-static bool g15E8Slot(uint32_t idx) {
- auto accel=g15E7Accel; auto em=accel?*reinterpret_cast<uint8_t *const *>(accel+0x380):nullptr;
- if(!em || idx>=64)return false;
- const int32_t lo=*reinterpret_cast<const int32_t *>(accel+0x11A0),hi=*reinterpret_cast<const int32_t *>(accel+0x11A4);
- if(lo<=static_cast<int32_t>(idx) && static_cast<int32_t>(idx)<=hi)return false;   // stamps do display
- const uint32_t sent=*reinterpret_cast<volatile uint32_t *>(em+0xFC+static_cast<size_t>(idx)*24);
- auto slots=*reinterpret_cast<volatile uint32_t *volatile **>(em+0x28);
- volatile uint32_t *slot=slots?slots[idx]:nullptr;
- if(!slot)return false;
- *slot=sent; __asm__ volatile("sfence":::"memory");
- __atomic_or_fetch(&g15E8DoneMask,1ULL<<idx,__ATOMIC_RELAXED);
- return true;
-}
+// O signalStampUpdate (a Apple ve o stamp concluido) roda no workloop do acelerador e fora do g15E4Lock (o sinal pode
+// gerar envios): g15E8Signal no fim do g15E7Fire, com os indices de g15E8DoneMask.
 static IOReturn g15E8SignalAct(OSObject *,void *a0,void *,void *,void *) {
  reinterpret_cast<void (*)(void *,const uint64_t *)>(g15E7SigStamp)(g15E7Accel,static_cast<const uint64_t *>(a0));
  return kIOReturnSuccess;
@@ -5813,15 +5801,68 @@ static void g15E8Signal() {   // sem o g15E4Lock
 }
 // Desregistro (free/PreFree) com trabalho pendente: conclui o stamp do canal se nenhum outro contexto vivo do mesmo
 // canal tem trabalho (o equivalente a sinalizar as fences do processo morto). Sob g15E4Lock, depois do DEREGISTER.
+// v2 (R1 01/12 09:45 com a v1: os 5 desregistros pendentes recusados -> o indice do stamp e compartilhado entre canais;
+// slot = "enviado" concluiria o trabalho dos outros). O slot so avanca ate o ultimo stamp do PROPRIO contexto (valor da
+// escrita imediata no anel pendente: PIPE_CONTROL do RCS, MI_FLUSH_DW/MI_STORE_DATA_IMM dos outros; candidato = valor
+// entre o slot atual e o enviado do indice), e para antes do 1o stamp pendente de outro contexto vivo do mesmo indice
+// (os valores sao crescentes por indice: esse outro ainda escreve o dele).
+static bool g15E8StampScan(const G15E4Ctx *e,uint32_t cur,uint32_t sent,uint32_t &lo,uint32_t &hi) {
+ uint32_t sz=0; auto ring=g15E7Ring(e,sz); if(!ring)return false;
+ g15E7Flush(e->cpu+0x1000/4,0x40);
+ uint32_t p=(e->cpu[0x1014/4]&0x1FFFFC)&(sz-1); const uint32_t end=(e->cpu[0x101C/4]&0x1FFFF8)&(sz-1);
+ uint32_t rem=(end+sz-p)&(sz-1);
+ for(uint32_t o=0;o<rem+64;o+=64)g15Clf(reinterpret_cast<volatile uint8_t *>(ring)+(((p&~63U)+o)&(sz-1)));
+ __asm__ volatile("mfence":::"memory");
+ const uint32_t lim=sent-cur; bool any=false; uint32_t dlo=0,dhi=0;
+ auto at=[&](uint32_t k){return ring[((p+4*k)&(sz-1))/4];};
+ while(rem) {
+  const uint32_t d=ring[p/4], ty=d>>29; uint32_t len=0, op=0xFF; bool w=false; uint32_t v=0;
+  if(ty==0){op=(d>>23)&0x3F;len=op<0x10?1:(d&0xFF)+2;}
+  else if(ty==2 || ty==3)len=(d&0xFF)+2;
+  else break;
+  if(len*4>rem)break;
+  if(ty==3 && (d&0xFFFF0000U)==0x7A000000U && len>=6 && ((at(1)>>14)&3)==1){w=true;v=at(4);}   // PIPE_CONTROL
+  else if(ty==0 && op==0x26 && len>=4 && ((d>>14)&3)==1){w=true;v=at(3);}                      // MI_FLUSH_DW
+  else if(ty==0 && op==0x20 && len>=4){w=true;v=at(3);}                                          // MI_STORE_DATA_IMM
+  if(w){const uint32_t dv=v-cur;if(dv && dv<=lim){if(!any || dv<dlo)dlo=dv;if(!any || dv>dhi)dhi=dv;any=true;}}
+  p=(p+4*len)&(sz-1); rem-=4*len;
+ }
+ if(any){lo=cur+dlo;hi=cur+dhi;}
+ return any;
+}
+// Sob g15E4Lock, com o anel pendente do contexto ainda intacto (antes do head = tail).
+static bool g15E8Complete(G15E4Ctx *e) {
+ if(g15E8Off() || !e->cpu || !g15E7Alive(e))return false;
+ const int32_t idx=g15E8Idx(e); auto accel=g15E7Accel;
+ auto em=accel?*reinterpret_cast<uint8_t *const *>(accel+0x380):nullptr;
+ if(idx<0 || !em)return false;
+ const int32_t dlo=*reinterpret_cast<const int32_t *>(accel+0x11A0),dhi=*reinterpret_cast<const int32_t *>(accel+0x11A4);
+ if(dlo<=idx && idx<=dhi)return false;   // stamps do display
+ auto slots=*reinterpret_cast<volatile uint32_t *volatile **>(em+0x28);
+ volatile uint32_t *slot=slots?slots[idx]:nullptr; if(!slot)return false;
+ const uint32_t sent=*reinterpret_cast<volatile uint32_t *>(em+0xFC+static_cast<size_t>(idx)*24);
+ const uint32_t cur=*slot;
+ uint32_t lo=0,hi=0;
+ if(!g15E8StampScan(e,cur,sent,lo,hi)){++g15E8[26];return false;}
+ uint32_t v=hi;
+ for(uint32_t i=0;i<g15E4TabN;++i) {
+  auto &o=g15E4Tab[i]; if(&o==e || !o.st || !o.cpu || !g15E7Alive(&o) || g15E8Idx(&o)!=idx || !g15E8Pending(&o))continue;
+  uint32_t olo=0,ohi=0;
+  if(g15E8StampScan(&o,cur,sent,olo,ohi) && olo-cur<=v-cur){v=olo-1;++g15E8[23];}
+ }
+ const uint32_t adv=v-cur;
+ if(!adv || adv>sent-cur)return false;
+ *slot=v; __asm__ volatile("sfence":::"memory");
+ __atomic_or_fetch(&g15E8DoneMask,1ULL<<idx,__ATOMIC_RELAXED);
+ ++g15E8[4]; g15E8[27]=adv;
+ return true;
+}
+// Desregistro (free/PreFree) com trabalho pendente: conclui os stamps do proprio contexto (o equivalente a sinalizar as
+// fences do processo morto). Sob g15E4Lock, depois do DEREGISTER.
 static void g15E8DropStamp(G15E4Ctx *e) {
  if(g15E8Off() || !e->cpu || !g15E7Alive(e) || !g15E8Pending(e))return;
  ++g15E8[5];
- const int32_t idx=g15E8Idx(e); if(idx<0)return;
- for(uint32_t i=0;i<g15E4TabN;++i) {
-  auto &o=g15E4Tab[i]; if(&o==e || !o.st || !o.cpu || !g15E7Alive(&o) || g15E8Idx(&o)!=idx)continue;
-  if(g15E8Pending(&o)){++g15E8[23];return;}
- }
- if(g15E8Slot(static_cast<uint32_t>(idx))){++g15E8[4];g15E7Kick(0,0);}
+ if(g15E8Complete(e))g15E7Kick(0,0);
 }
 static bool g15E8IsBanned(const G15E4Ctx *e) {
  if(!g15E8BanN)return false;
@@ -5837,10 +5878,9 @@ static void g15E8Discard(G15E4Ctx *e) {
   e->st=1;
  }
  if(!e->cpu)return;
- const bool alive=g15E7Alive(e);
+ if(g15E7Alive(e) && g15E8Pending(e))g15E8Complete(e);   // v2: antes do head = tail (le os stamps do anel pendente)
  g15E7Flush(e->cpu+0x1000/4,0x40);
  g15E7Fix(e,e->cpu[0x101C/4],false);
- if(alive){const int32_t idx=g15E8Idx(e);if(idx>=0)g15E8Slot(static_cast<uint32_t>(idx));}
 }
 static void g15E8BanSubmit(G15E4Ctx *e,uint32_t) {++g15E8[3];g15E8Discard(e);g15E7Kick(0,0);}
 // Culpa por tarefa: uma por recuperacao completa (now = inicio dela), janela de 60 s.
