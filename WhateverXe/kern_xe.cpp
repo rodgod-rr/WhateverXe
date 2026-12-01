@@ -4417,6 +4417,7 @@ static bool g15E7HangPanic() {static int v=-1;if(v<0)v=checkKernelArgument("-wex
 // v5: 40 systemWillSleep, 41 c000 ao dormir, 42 registerCommandTransportBuffers ate agora, 43 ganchos de repouso do modo 70
 static uint32_t g15E8[44] {};
 static volatile uint32_t g15E8WakeCheck {};
+static uint32_t g15E8Cls[4] {};   // envios por classe GuC (render, video, videoenhance, copia): G15Guc70Cls
 static uintptr_t g15E4SelfPid {};
 static void *g15E8WsTask {};
 static volatile uint64_t g15E8DoneMask {};
@@ -4842,7 +4843,7 @@ static uint64_t g15E4Submit(void *,uint32_t uk,const uint32_t *desc,uint32_t cs,
   g15E4Panic("LRC sem endereco CPU",d0,static_cast<uint32_t>(reinterpret_cast<uint64_t>(buf)),static_cast<uint32_t>(lsz));
  IOLockLock(g15E4Lock);
  auto &s=g15E4St; ++s[0]; ++g15E3Seen[2];
- s[9]=d0; s[10]=tail; s[11]=cs; s[19]|=1U<<gc; s[20]=uk;
+ s[9]=d0; s[10]=tail; s[11]=cs; s[19]|=1U<<gc; s[20]=uk; ++g15E8Cls[gc&3];
  const uint64_t key=reinterpret_cast<uint64_t>(hc);
  G15E4Ctx *e=g15E4Find(key);
  if(e && e->lrc!=(d0>>12)){++s[6];g15E4Drop(e,false);e=nullptr;}
@@ -4939,7 +4940,9 @@ static uintptr_t g15E4ProcName {};
 // GEN6_RPNSWREQ 0xA008 = f<<23 (unidades de 16,67 MHz) com forcewake GT num bit proprio (5). Desligar: debug.g15gtgov=0
 // (para de pedir) ou -wex-g15-guc70-norps. Registro G15Guc70Rps = {pedidos, ultimo pedido, RPSTAT, caps}.
 static thread_call_t g15E6RpsCall {};
-static uint32_t g15E6Rps[4] {};
+// Etapa 8 (passos 3 e 4): +4 GT_PERF_LIMIT_REASONS 0x1381A8 (por que a GT nao passa de 1200 MHz), +5 HUC_STATUS2 0xD3B0
+// (bit 7 = HuC verificado), +6 RPSTAT com forcewake, +7 leituras; uma vez por segundo, com o forcewake GT num bit proprio (5)
+static uint32_t g15E6Rps[8] {};
 static void g15E6RpsFire(thread_call_param_t,thread_call_param_t) {
  auto m=g15HangMmio;
  if(m && g15GtGov) {
@@ -4956,6 +4959,14 @@ static void g15E6RpsFire(thread_call_param_t,thread_call_param_t) {
    }
   }
   g15E6Rps[2]=r(0xA01C); g15E6Rps[3]=caps;
+  static uint32_t tick=0;
+  if(++tick>=50) {
+   tick=0;
+   *reinterpret_cast<volatile uint32_t *>(m+0xA188)=0x00200020;
+   for(int i=0;i<500 && !(r(0x130044)&0x20);++i)IODelay(10);
+   g15E6Rps[4]=r(0x1381A8); g15E6Rps[5]=r(0xD3B0); g15E6Rps[6]=r(0xA01C); ++g15E6Rps[7];
+   *reinterpret_cast<volatile uint32_t *>(m+0xA188)=0x00200000;
+  }
  }
  uint64_t dl; clock_interval_to_deadline(20,kMillisecondScale,&dl); thread_call_enter_delayed(g15E6RpsCall,dl);
 }
@@ -5002,6 +5013,7 @@ static bool g15E4Tick() {
  IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70E7",g15E7,sizeof(g15E7));
  IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70E8",g15E8,sizeof(g15E8));
  IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70Rps",g15E6Rps,sizeof(g15E6Rps));
+ IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70Cls",g15E8Cls,sizeof(g15E8Cls));
  s[23]=static_cast<uint32_t>(g15E5PendOn); s[27]=r(0x190038); s[28]=r(0x1900E8); s[29]=r(0x130044); s[30]=r(0xA188);
  IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70E4St",s,sizeof(g15E4St));
  IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70E4Ev",g15E4Ev,sizeof(g15E4Ev));
