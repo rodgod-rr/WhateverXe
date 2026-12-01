@@ -4942,7 +4942,11 @@ static uintptr_t g15E4ProcName {};
 static thread_call_t g15E6RpsCall {};
 // Etapa 8 (passos 3 e 4): +4 GT_PERF_LIMIT_REASONS 0x1381A8 (por que a GT nao passa de 1200 MHz), +5 HUC_STATUS2 0xD3B0
 // (bit 7 = HuC verificado), +6 RPSTAT com forcewake, +7 leituras; uma vez por segundo, com o forcewake GT num bit proprio (5)
-static uint32_t g15E6Rps[8] {};
+// +8/+9 MSR 0x601 VR_CURRENT_CONFIG (PL4: bits 12:0 em 1/8 A, bit 31 trava) baixo/alto, +10/+11 MSR 0x610 PKG_POWER_LIMIT
+// (PL1 bits 14:0, PL2 bits 46:32, unidades do 0x606) baixo/alto, +12 MSR 0x606 (unidades): o teto de 1200 MHz e PL4 so no
+// macOS (o Fedora chega a 1450): ver se o X86PlatformPlugin baixa o PL4. So leitura.
+static uint32_t g15E6Rps[13] {};
+static uint64_t g15Rdmsr(uint32_t m) {uint32_t lo,hi;__asm__ volatile("rdmsr":"=a"(lo),"=d"(hi):"c"(m));return (static_cast<uint64_t>(hi)<<32)|lo;}
 static void g15E6RpsFire(thread_call_param_t,thread_call_param_t) {
  auto m=g15HangMmio;
  if(m && g15GtGov) {
@@ -4965,6 +4969,9 @@ static void g15E6RpsFire(thread_call_param_t,thread_call_param_t) {
    *reinterpret_cast<volatile uint32_t *>(m+0xA188)=0x00200020;
    for(int i=0;i<500 && !(r(0x130044)&0x20);++i)IODelay(10);
    g15E6Rps[4]=r(0x1381A8); g15E6Rps[5]=r(0xD3B0); g15E6Rps[6]=r(0xA01C); ++g15E6Rps[7];
+   const uint64_t vr=g15Rdmsr(0x601), pl=g15Rdmsr(0x610);
+   g15E6Rps[8]=static_cast<uint32_t>(vr); g15E6Rps[9]=static_cast<uint32_t>(vr>>32);
+   g15E6Rps[10]=static_cast<uint32_t>(pl); g15E6Rps[11]=static_cast<uint32_t>(pl>>32); g15E6Rps[12]=static_cast<uint32_t>(g15Rdmsr(0x606));
    *reinterpret_cast<volatile uint32_t *>(m+0xA188)=0x00200000;
   }
  }
