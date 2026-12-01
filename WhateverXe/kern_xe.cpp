@@ -4408,7 +4408,10 @@ static bool g15E7HangPanic() {static int v=-1;if(v<0)v=checkKernelArgument("-wex
 // despertar, 19 H2G head no despertar, 20 H2G tail no despertar, 21 stamps sinalizados, 22 culpa do ultimo banido,
 // 23 v2: conclusoes limitadas pelo stamp pendente de outro contexto do indice, 24 enderecos de semaforo coletados,
 // 25 semaforos de outros anulados, 26 v2: pendentes sem escrita de stamp no anel, 27 v2: ultimo avanco do slot
-static uint32_t g15E8[28] {};
+// v3: 28 descartes por rajada de CAT/CONTEXT_RESET do mesmo contexto, 29 id GuC dele, 30 pid dele, 31 culpas pelo
+// caminho de canal, 32 conclusoes limitadas no restart forcado, 33 restarts forcados sem stamp achado (nao concluidos),
+// 34 semaforos de outros anulados no caminho de canal, 35 banimentos pelo caminho de canal
+static uint32_t g15E8[36] {};
 static uintptr_t g15E4SelfPid {};
 static void *g15E8WsTask {};
 static volatile uint64_t g15E8DoneMask {};
@@ -4756,6 +4759,9 @@ __attribute__((noreturn,noinline)) static void g15E4Panic(const char *what,uint3
    "ef cls %x ipehr %08x rstctl %08x ctl %08x acthd %08x mode %08x flt %08x | wake %u c000 %08x h2g %x/%x",
    g15E8[0],g15E8[1],g15E8BanName,g15E8[2],g15E8[22],g15E8[3],g15E8[4],g15E8[5],g15E8[23],g15E8[6],g15E8[7],g15E8[21],g15E8[24],g15E8[25],g15E8[15],
    g15E8[8],g15E8[9],g15E8[10],g15E8[11],g15E8[12],g15E8[13],g15E8[14],g15E8[17],g15E8[18],g15E8[19],g15E8[20]);
+  const size_t L5=strnlen(msg,sizeof(msg));
+  if(L5+140<sizeof(msg))snprintf(msg+L5,sizeof(msg)-L5," | v3 rajada %u ctx %x pid %u canal culpa %u sem %u ban %u forcado %u/%u ult %x",
+   g15E8[28],g15E8[29],g15E8[30],g15E8[31],g15E8[34],g15E8[35],g15E8[32],g15E8[33],g15E8[27]);
  }
  panic("%s",msg);
 }
@@ -5653,11 +5659,29 @@ static void g15E7Enable(G15E4Ctx *e) {
  e->st=3; ++g15E7[14];
 }
 // CONTEXT_RESET: o GuC ja resetou o motor e deixou o contexto desligado (i915 __guc_reset_context: clr_context_enabled).
+static void g15E8Discard(G15E4Ctx *e);
+static void g15E8StrikeAdd(const G15E4Ctx *e,uint64_t now);
+static bool g15E8Pending(const G15E4Ctx *e);
+static bool g15E8Complete(G15E4Ctx *e);
 static uint32_t g15E7Light(uint32_t id) {
  G15E4Ctx *e=nullptr;
  for(uint32_t i=0;i<g15E4TabN && !e;++i)if(g15E4Tab[i].st && g15E4Tab[i].id==id)e=&g15E4Tab[i];
  if(!e || !e->cpu)return 0;
  ++g15E7[26];
+ // etapa 8 v3 (01/12 10:05-10:09: o contexto 6 do WindowServer com 70 CONTEXT_RESET e 170 CAT em poucos minutos, a tela
+ // congelada): o mesmo contexto 5 vezes em 10 s -> o trabalho pendente dele e descartado (stamps proprios concluidos) em
+ // vez de reenviado; o proximo envio o religa. Culpa para a tarefa (o WindowServer nao e banido).
+ if(!g15E8Off()) {
+  static uint32_t lastId=0, n=0; static uint64_t t0=0; const uint64_t now=g15E8Now();
+  if(id!=lastId || now-t0>10000000000ULL){lastId=id;n=0;t0=now;}
+  if(++n>=5) {
+   n=0; ++g15E8[28]; g15E8[29]=id; g15E8[30]=e->pid; g15E8StrikeAdd(e,now);
+   if(e->st==3)e->st=1;
+   g15E8Discard(e);
+   g15E7Kick(0,0);
+   return 1;
+  }
+ }
  if(e->st==3)e->st=1;
  g15E7Flush(e->cpu+0x1000/4,0x40);
  const uint32_t h=e->cpu[0x1014/4];
@@ -5766,6 +5790,9 @@ static void g15E7Force(G15E4Ctx *e) {   // sob g15E4Lock
   g15E4Want(0x1002,e->id,0); const uint32_t q[3] {0x1001,e->id,0}; g15E4Send(q,3); g15E4Wait(0x1002,e->id); g15E4Want(0,0);
   e->st=1;
  }
+ // etapa 8 v3: conclui so os stamps do proprio contexto (o indice e compartilhado: slot = enviado concluia o trabalho
+ // pendente de outros, ex. o WindowServer, que perdia a memoria com a GPU ainda usando -> rajada de CAT do contexto 6)
+ if(!g15E8Off() && g15E7Alive(e) && g15E8Pending(e)){if(g15E8Complete(e))++g15E8[32];else ++g15E8[33];}
  g15E7Flush(e->cpu+0x1000/4,0x40);
  g15E7Fix(e,e->cpu[0x101C/4],false);
 }
@@ -5921,7 +5948,8 @@ static bool g15E7ResetEngine(void *,void *hcv) {
    IOLockLock(g15E4Lock);
    auto e=g15E4Find(reinterpret_cast<uint64_t>(hcv)); if(e && g15E7Alive(e))g15E7Force(e);
    IOLockUnlock(g15E4Lock);
-   g15E7ForceStamp(static_cast<const uint8_t *>(hcv));   // o restart segura o hc vivo
+   if(g15E8Off())g15E7ForceStamp(static_cast<const uint8_t *>(hcv));   // o restart segura o hc vivo
+   else g15E8Signal();   // v3: so os stamps do proprio contexto (g15E8Complete no g15E7Force)
    return true;
   }
  }
@@ -5934,6 +5962,26 @@ static bool g15E7ResetEngine(void *,void *hcv) {
   if(!g15E7Dead) {
    g15E7Flush(e->cpu+0x1000/4,0x40);
    const uint32_t h=e->cpu[0x1014/4];
+   // etapa 8 v3: os MI_SEMAPHORE_WAIT pendentes deste contexto tem o endereco coletado e os outros contextos que esperam
+   // o mesmo endereco tambem sao soltos (R1 01/12 10:02: contextos diferentes parando em sequencia no mesmo semaforo);
+   // culpa da tarefa pelo caminho de canal, banimento com 5 em 60 s (WindowServer nunca)
+   if(!g15E8Off()) {
+    uint64_t adr[8] {}; uint32_t na=0;
+    g15E7Nop(e,h,e->cpu[0x101C/4],true,adr,&na,true);
+    if(na) {
+     const uint32_t before=g15E8[25];
+     for(uint32_t i=0;i<g15E4TabN;++i) {
+      auto &o=g15E4Tab[i]; if(&o==e || !o.st || !o.cpu || !g15E7Alive(&o) || !g15E8Pending(&o))continue;
+      g15E7Nop(&o,o.cpu[0x1014/4],o.cpu[0x101C/4],true,adr,&na,false);
+     }
+     g15E8[34]+=g15E8[25]-before;
+    }
+    const uint64_t now=g15E8Now(); g15E8StrikeAdd(e,now); ++g15E8[31];
+    if(G15E8Task *c=g15E8Pick(now,5); c && c->task==g15E8TaskOf(e) && g15E8BanTask(*c,now)) {
+     ++g15E8[35]; IOLockUnlock(g15E4Lock); g15E8Signal(); return true;
+    }
+    g15E7Flush(e->cpu+0x1000/4,0x40);
+   }
    g15E7Fix(e,h,true); ++g15E7[43];
    if(e->st==1 && (h&0x1FFFFC)!=(e->cpu[0x101C/4]&0x1FFFF8))g15E7Enable(e);
   }
@@ -6052,7 +6100,7 @@ static bool g15E7Full() {
    auto &e=g15E4Tab[i]; g15E7G[i]=0; if(!e.st)continue;
    int eng=-1;
    if(e.cpu){g15E7Flush(e.cpu+0x1000/4,0x40);for(int j=0;j<4;++j)if(on[j] && ccid[j] && head[j]!=tail[j] && (e.cpu[0x1024/4]&~0xFFFU)==ccid[j])eng=j;}
-   bool g=false; for(uint32_t k=0;k<nc;++k)if(cat[k]==e.id)g=true;
+   bool g=false; for(uint32_t k=0;k<nc;++k)if(cat[k]==e.id){g=true;g15E8[29]=e.id;g15E8[30]=e.pid;}   // e8 v3: dono do CAT
    if(eng>=0 && (hung&(1U<<eng)))g=true;
    g15E7G[i]=static_cast<uint8_t>((g?1:0)|(eng>=0?2+(eng<<2):0)); if(g)++ng;
   }
@@ -6232,7 +6280,8 @@ static uint64_t g15EvtTimeoutWrap(void *self,uint64_t idx,uint64_t c,uint64_t d,
      if(rN[i]==2 && IOLockTryLock(g15E4Lock)) {   // 7b v2: 2o restart do idx em 30 s -> descarta e conclui o stamp
       bool p2=false; G15E4Ctx *o2=g15E7Owner(i,p2); if(o2)g15E7Force(o2);
       IOLockUnlock(g15E4Lock);
-      if(g15E7StampDone(self,i))++g15E7[47];
+      if(g15E8Off()){if(g15E7StampDone(self,i))++g15E7[47];}
+      else g15E8Signal();   // v3: conclusao limitada feita no g15E7Force
       return 0;
      }
      ++g15E7[40]; if(rtype==4)++g15E7[41];
