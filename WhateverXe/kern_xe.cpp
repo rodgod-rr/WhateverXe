@@ -4414,7 +4414,8 @@ static bool g15E7HangPanic() {static int v=-1;if(v<0)v=checkKernelArgument("-wex
 // 34 semaforos de outros anulados no caminho de canal, 35 banimentos pelo caminho de canal
 // v4: 36 recargas do GuC vistas (registerCommandTransportBuffers depois do boot), 37 contextos re-registrados nelas,
 // 38 c000 no despertar sem READY (recuperacao completa pedida), 39 golden refeitos (ADS novo)
-static uint32_t g15E8[40] {};
+// v5: 40 systemWillSleep, 41 c000 ao dormir, 42 registerCommandTransportBuffers ate agora, 43 ganchos de repouso do modo 70
+static uint32_t g15E8[44] {};
 static volatile uint32_t g15E8WakeCheck {};
 static uintptr_t g15E4SelfPid {};
 static void *g15E8WsTask {};
@@ -4777,6 +4778,8 @@ __attribute__((noreturn,noinline)) static void g15E4Panic(const char *what,uint3
    g15E8[28],g15E8[29],g15E8[30],g15E8[31],g15E8[34],g15E8[35],g15E8[32],g15E8[33],g15E8[27]);
   const size_t L6=strnlen(msg,sizeof(msg));
   if(L6+80<sizeof(msg))snprintf(msg+L6,sizeof(msg)-L6," | v4 recargas %u rereg %u wakesemready %u gold %x",g15E8[36],g15E8[37],g15E8[38],g15E7GoldDone);
+  const size_t L7=strnlen(msg,sizeof(msg));
+  if(L7+80<sizeof(msg))snprintf(msg+L7,sizeof(msg)-L7," | v5 dormir %u c000 %08x regctb %u gancho %x",g15E8[40],g15E8[41],g15E8[42],g15E8[43]);
  }
  panic("%s",msg);
 }
@@ -5089,6 +5092,7 @@ static const char *g15E7PatchFree(KernelPatcher &patcher,mach_vm_address_t addre
  patcher.applyLookupPatch(&patch,site,13);patcher.clearError();
  return memcmp(site,rep,12)?"PatchFailed":"Ready";
 }
+static bool g15G70RouteSleep(KernelPatcher &patcher,mach_vm_address_t address,size_t size);
 static void g15E3Install(KernelPatcher &patcher,mach_vm_address_t address,size_t size) {
  static const uint8_t pCtb[12] {0x55,0x48,0x89,0xe5,0x41,0x56,0x53,0x48,0x83,0xec,0x20,0x49};   // 0x203e6
  static const uint8_t pAct[12] {0x55,0x48,0x89,0xe5,0x48,0x89,0xf8,0x48,0x8b,0xbf,0x10,0x0a};   // 0x21810
@@ -5117,6 +5121,7 @@ static void g15E3Install(KernelPatcher &patcher,mach_vm_address_t address,size_t
    g15E7BeginReset=g15E7EndReset=nullptr;
  }
  if(e4 && !g15E7Call)g15E7Call=thread_call_allocate(g15E7Fire,nullptr);
+ if(e4 && !checkKernelArgument("-wex-g15-guc70-nosleephook"))g15E8[43]=g15G70RouteSleep(patcher,address,size)?1:0x80;   // etapa 8 v5
  if(e4 && g15E4Lock && !checkKernelArgument("-wex-g15-guc70-nopre"))
   IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70E7Pre",g15E7PatchFree(patcher,address,size));
  if(e4 && g15E4Lock && !checkKernelArgument("-wex-g15-guc70-nocanal")) {   // 7b: resetGraphicsEngine sem GDRST no modo 70
@@ -6197,6 +6202,27 @@ static bool g15E8ReloadBegin(uint32_t k) {
  return true;
 }
 static void g15E8ReloadEnd(bool again) {if(again){g15E8Resync();IOLockUnlock(g15E4Lock);}}
+// Etapa 8 v5: no modo 70 o gancho de systemWillSleep/systemDidWake do host (installTGLCSB12) nao e instalado, entao o
+// diagnostico do despertar e a conferencia do READY da v4 nunca rodavam (01/12 18:45: G15Guc70E8[17] = 0 depois de um
+// repouso). Ganchos proprios, so quando os do host nao estao (g15OrgDidWake = 0).
+static void g15E8OnWake() {
+ if(!g15Guc70E4 || !g15HangMmio)return;
+ ++g15E8[17]; g15E8[18]=*reinterpret_cast<volatile uint32_t *>(g15HangMmio+0xC000); g15E8[42]=g15E3Seen[0];
+ if(auto c=g15Guc70CtbVa){g15Clf(c);__asm__ volatile("mfence":::"memory");g15E8[19]=c[0];g15E8[20]=c[1];}
+ // v4: 3 s depois (a Apple pode recarregar o GuC depois deste ponto), o g15E7Fire confere o READY; sem ele, recuperacao
+ // completa (recarga nossa + re-registro)
+ if(!g15E7HangPanic() && !checkKernelArgument("-wex-g15-guc70-noresync")){g15E8WakeCheck=1;g15E7Kick(3000,0);}
+ IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70E8",g15E8,sizeof(g15E8));
+}
+static mach_vm_address_t g15G70OrgWill {}, g15G70OrgWake {};
+static uint64_t g15G70WillSleep(void *acc) {
+ ++g15E8[40]; if(g15HangMmio)g15E8[41]=*reinterpret_cast<volatile uint32_t *>(g15HangMmio+0xC000); g15E8[42]=g15E3Seen[0];
+ return reinterpret_cast<uint64_t (*)(void *)>(g15G70OrgWill)(acc);
+}
+static uint64_t g15G70DidWake(void *acc) {
+ const uint64_t r=reinterpret_cast<uint64_t (*)(void *)>(g15G70OrgWake)(acc);
+ g15E8OnWake(); return r;
+}
 
 // Agenda: G2H, timeout de stamp e vigia chamam g15E7Kick; roda sob o g15E4Lock (o envio da Apple espera). Laco: 6
 // recuperacoes completas em 60 s = panic com o estado (nao converge).
@@ -18986,6 +19012,13 @@ bool tglCSBSerialize(void *,void *,OSSerialize *serializer) {
 // de status da GPU invalida; para saber a ordem real, contam-se systemWillSleep/systemDidWake do IntelAccelerator,
 // o resetOnWake e os eventos de CSB desde o ultimo "vai dormir", e o panic sai com esses numeros (o que sobrevive).
 static mach_vm_address_t g15OrgWillSleep=0,g15OrgDidWake=0;
+static bool g15G70RouteSleep(KernelPatcher &patcher,mach_vm_address_t address,size_t size) {   // etapa 8 v5 (ver g15E8OnWake)
+ if(g15OrgDidWake || g15G70OrgWake)return true;
+ KernelPatcher::RouteRequest r[] {{"__ZN16IntelAccelerator15systemWillSleepEv",g15G70WillSleep,g15G70OrgWill},
+  {"__ZN16IntelAccelerator13systemDidWakeEv",g15G70DidWake,g15G70OrgWake}};
+ const bool ok=patcher.routeMultiple(kextIntelTGL.loadIndex,r,2,address,size); patcher.clearError();
+ return ok;
+}
 static volatile uint32_t g15GpuAsleep=0;  // bit por motor (indice de tglCSBEngines)
 static volatile uint64_t g15CSBDropped=0,g15CSBStale=0,g15CSBFixed=0;
 static uint32_t g15StaleLog[8][8];static volatile uint32_t g15StaleN=0;
@@ -19114,12 +19147,7 @@ static uint64_t g15WrapDidWake(void *acc) {
  // GuC 70 etapa 8, passo 1: o GuC depois do repouso (c000 READY? o H2G andando?). 30/11 18:53-19:09 o repouso pela
  // tampa voltou bem no modo 70; a recarga no despertar so entra se isto mostrar o GuC parado.
  if(g15Guc70E4 && g15HangMmio) {
-  ++g15E8[17]; g15E8[18]=*reinterpret_cast<volatile uint32_t *>(g15HangMmio+0xC000);
-  // v4: 3 s depois (a Apple pode recarregar o GuC depois deste ponto), o g15E7Fire confere o READY; sem ele, recuperacao
-  // completa (recarga nossa + re-registro)
-  if(!g15E7HangPanic() && !checkKernelArgument("-wex-g15-guc70-noresync")){g15E8WakeCheck=1;g15E7Kick(3000,0);}
-  if(auto c=g15Guc70CtbVa){g15Clf(c);__asm__ volatile("mfence":::"memory");g15E8[19]=c[0];g15E8[20]=c[1];}
-  IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70E8",g15E8,sizeof(g15E8));
+  g15E8OnWake();
  }
  g15PublishSleep();return ret;
 }
