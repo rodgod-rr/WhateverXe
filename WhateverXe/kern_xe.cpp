@@ -4368,7 +4368,7 @@ __attribute__((noreturn,noinline)) static void g15E4Panic(const char *what,uint3
 // 7 ENGINE_FAILURE, 8 ultimo classe<<8|inst, 9 motivo, 10 recuperacoes completas, 11 us da ultima, 12 c000 depois da
 // recarga, 13 contextos re-registrados, 14 reenviados, 15 culpados limpos, 16 BB_START anulados, 17 semaforos anulados,
 // 18 falhas de leitura do anel, 19 timeouts de stamp, 20 bytes do golden RCS, 21 mascara dos golden (bit = classe GuC),
-// 22 RESET_CTL do RCS antes, 23 us do GDRST, 24 ultimo gatilho (1 falha, 2 CAT, 3 timeout, 4 vigia, 5 GuC sem resposta), 25 envios adiados
+// 22 RESET_CTL do RCS antes, 23 us do GDRST, 24 ultimo gatilho (1 falha, 2 CAT, 3 timeout, 4 vigia, 5 GuC sem resposta, 7 GuC sem READY no despertar), 25 envios adiados
 // com o GuC parado, 26 reparos leves, 27 0xC340, 28 0xC050, 29 MODE_IDLE que nao veio (mascara), 30 crash/excecao do GuC,
 // 31 GDRST que nao limpou | v3: 32 chutes pedidos, 33 contextos desligados/religados no chute, 34 semaforos pulados no
 // chute, 35 chutados fora de semaforo, 36 stamps orfaos concluidos, 37 tipo do ultimo timeout (IGHwCsType), 38 contextos
@@ -4377,6 +4377,7 @@ __attribute__((noreturn,noinline)) static void g15E4Panic(const char *what,uint3
 // contextos reparados nele, 44 stamps orfaos sem dono, 45 recuperacoes completas por restart repetido, 46 ultimo idx, 47 v2:
 // stamps forcados (restart que nao terminou ou 2o restart do idx)
 static uint32_t g15E7[48] {};
+static uint32_t g15E7GoldDone {};   // e8 v4: classes com golden copiado no ADS atual (ADS novo = 0)
 static volatile uint32_t g15E7KickCls {};
 static const uint8_t *g15E7Lut {}, *g15E7LutSci {};
 static mach_vm_address_t g15E7SigStamp {}, g15E7GetStamps {};
@@ -4411,7 +4412,10 @@ static bool g15E7HangPanic() {static int v=-1;if(v<0)v=checkKernelArgument("-wex
 // v3: 28 descartes por rajada de CAT/CONTEXT_RESET do mesmo contexto, 29 id GuC dele, 30 pid dele, 31 culpas pelo
 // caminho de canal, 32 conclusoes limitadas no restart forcado, 33 restarts forcados sem stamp achado (nao concluidos),
 // 34 semaforos de outros anulados no caminho de canal, 35 banimentos pelo caminho de canal
-static uint32_t g15E8[36] {};
+// v4: 36 recargas do GuC vistas (registerCommandTransportBuffers depois do boot), 37 contextos re-registrados nelas,
+// 38 c000 no despertar sem READY (recuperacao completa pedida), 39 golden refeitos (ADS novo)
+static uint32_t g15E8[40] {};
+static volatile uint32_t g15E8WakeCheck {};
 static uintptr_t g15E4SelfPid {};
 static void *g15E8WsTask {};
 static volatile uint64_t g15E8DoneMask {};
@@ -4598,13 +4602,22 @@ static uint32_t g15Ct70Send(const uint32_t *a,uint32_t n,uint32_t *resp,uint32_t
  for(;us<1000000;us+=10){if(g15Ct70Recv(fence,resp,rn))return resp[0];IODelay(10);}
  return 2;
 }
+static bool g15E8ReloadBegin(uint32_t k);
+static void g15E8ReloadEnd(bool again);
 static uint64_t g15E3RegCtb(void *) {
- __atomic_add_fetch(&g15E3Seen[0],1,__ATOMIC_RELAXED);
+ const uint32_t k=__atomic_add_fetch(&g15E3Seen[0],1,__ATOMIC_RELAXED);
+ // Etapa 8 v4 (01/12 18:29: depois do repouso pela tampa com o YouTube tocando, hangs em sequencia (ctx 6 do WindowServer
+ // em semaforo, depois 31, 105, 107) e o WindowServer morto 2x pelo watchdog): a Apple recarrega o GuC no despertar
+ // (loadGuCBinary + este registerCommandTransportBuffers), o GuC volta sem nenhum contexto registrado e a nossa tabela os
+ // dava como registrados/ligados (so SCHED_CONTEXT para ids que o GuC nao conhece). Da 2a chamada em diante: fences e
+ // MODE_SET pendentes zerados antes do CTB novo e, depois, todos os contextos re-registrados (g15E8Resync).
+ const bool again=g15E8ReloadBegin(k);
  if(!g15Ct70Up()) {
   auto &u=g15Ct70Up_;
   panic("G15 GuC70 etapa3: CTB 70 nao subiu (fwack %x selfcfg %08x %08x %08x %08x %08x %08x ctl %08x) c000=%08x",
    u[1],u[2],u[3],u[4],u[5],u[6],u[7],u[8],g15HangMmio?*reinterpret_cast<volatile uint32_t *>(g15HangMmio+0xC000):0);
  }
+ g15E8ReloadEnd(again);
  return 1;   // a Apple guarda o objeto CTB dela, mas todo envio passa pelo stub abaixo
 }
 static uint64_t g15E3Action(void *,const uint32_t *a,uint32_t n,int,uint32_t *resp) {
@@ -4762,6 +4775,8 @@ __attribute__((noreturn,noinline)) static void g15E4Panic(const char *what,uint3
   const size_t L5=strnlen(msg,sizeof(msg));
   if(L5+140<sizeof(msg))snprintf(msg+L5,sizeof(msg)-L5," | v3 rajada %u ctx %x pid %u canal culpa %u sem %u ban %u forcado %u/%u ult %x",
    g15E8[28],g15E8[29],g15E8[30],g15E8[31],g15E8[34],g15E8[35],g15E8[32],g15E8[33],g15E8[27]);
+  const size_t L6=strnlen(msg,sizeof(msg));
+  if(L6+80<sizeof(msg))snprintf(msg+L6,sizeof(msg)-L6," | v4 recargas %u rereg %u wakesemready %u gold %x",g15E8[36],g15E8[37],g15E8[38],g15E7GoldDone);
  }
  panic("%s",msg);
 }
@@ -5445,7 +5460,7 @@ static void g15Ads70Build(void *guc,volatile uint8_t *mmio) {
  if(!va || (gva&0xFFF) || gva+total>0xFEE00000ULL){rec[9]=4;return;}
  g15Ads70Buf=buf;
  bzero(va,total);
- g15E7AdsVa=va; g15E7Accel=accel; g15E7GoldOff=goldOff; g15E7RegOff=regOff; g15E7PrivOff=privOff; g15E7PrivSz=privSz;
+ g15E7AdsVa=va; g15E7Accel=accel; if(g15E7GoldDone)++g15E8[39]; g15E7GoldDone=0; g15E7GoldOff=goldOff; g15E7RegOff=regOff; g15E7PrivOff=privOff; g15E7PrivSz=privSz;
  const uint32_t base=static_cast<uint32_t>(gva);
  auto b=reinterpret_cast<G15GucAdsBlob70 *>(va);
  // politicas globais (guc_policies_init): reset de motor ligado
@@ -5551,7 +5566,7 @@ static void g15E7Flush(volatile void *p,uint32_t n) {
 // tamanho do i915 no Gen12. BCS/VCS/VECS: a Apple nao tem imagem padrao; copia a LRC (2 paginas) de um contexto ocioso da
 // classe. Uma vez por classe. -wex-g15-guc70-nogoldrcs / -nogoldxcs deixam zerado.
 static void g15E7Golden() {
- static uint32_t done=0;
+ auto &done=g15E7GoldDone;
  auto va=g15E7AdsVa; if(!va || !g15E7Accel || done==0xF)return;
  if(g15HangMmio && !g15E7[27]){g15E7[27]=*reinterpret_cast<volatile uint32_t *>(g15HangMmio+0xC340);g15E7[28]=*reinterpret_cast<volatile uint32_t *>(g15HangMmio+0xC050);}
  auto b=reinterpret_cast<G15GucAdsBlob70 *>(va); const uint32_t base=g15Guc70Rec[0]; constexpr uint32_t P=0x1000;
@@ -6156,6 +6171,33 @@ static bool g15E7Full() {
  return ok;
 }
 
+// Etapa 8 v4: o GuC foi recarregado pela Apple (despertar): nenhum contexto esta registrado nele. Sob g15E4Lock, com o
+// CTB novo de pe: todos viram st 5 (registram no proximo envio, como na recuperacao completa) e os que tem trabalho
+// pendente na LRC sao registrados e ligados ja (o trabalho de antes do repouso volta a andar).
+static void g15E8Resync() {
+ ++g15E8[36];
+ uint32_t n=0;
+ for(uint32_t i=0;i<g15E4TabN;++i) {
+  auto &e=g15E4Tab[i]; if(!e.st)continue;
+  e.st=5; e.sh=1; if(!e.cpu || !g15E7Alive(&e) || g15E7Dead)continue;
+  if(g15E8IsBanned(&e)){g15E8Discard(&e);continue;}
+  if(!g15E8Pending(&e))continue;
+  const uint32_t reg[12] {0x4502,1,e.id,e.cls,1,0,0,0,0,0,e.d0,0};
+  g15E4Send(reg,12);
+  uint32_t pol[10] {0x100B,e.id,(0x2003U<<16)|1,2,(0x2001U<<16)|1,g15E6Pol(0),(0x2002U<<16)|1,g15E6Pol(1),(0x2005U<<16)|1,0};
+  g15E4Send(pol,10);
+  e.st=1; g15E7Enable(&e); ++n;
+ }
+ g15E8[37]+=n;
+}
+static bool g15E8ReloadBegin(uint32_t k) {
+ if(k<=1 || !g15E4Lock || checkKernelArgument("-wex-g15-guc70-noresync"))return false;
+ IOLockLock(g15E4Lock);
+ g15Ct70PendFence=0x10000; g15Ct70RespFence=0x10000; g15E4Want(0,0); g15E5PendOn=0; g15E7Dead=0;
+ return true;
+}
+static void g15E8ReloadEnd(bool again) {if(again){g15E8Resync();IOLockUnlock(g15E4Lock);}}
+
 // Agenda: G2H, timeout de stamp e vigia chamam g15E7Kick; roda sob o g15E4Lock (o envio da Apple espera). Laco: 6
 // recuperacoes completas em 60 s = panic com o estado (nao converge).
 static void g15E7Fire(thread_call_param_t,thread_call_param_t) {
@@ -6166,6 +6208,10 @@ static void g15E7Fire(thread_call_param_t,thread_call_param_t) {
  if(!g15E7Dead){uint32_t d[4],rn=0;g15Ct70Recv(0x10000,d,rn);}
  static uint32_t catDone=0;
  uint64_t now=0; absolutetime_to_nanoseconds(mach_absolute_time(),&now);
+ if(g15E8WakeCheck && g15HangMmio) {   // etapa 8 v4: GuC sem READY 3 s depois do despertar -> recuperacao completa
+  g15E8WakeCheck=0; const uint32_t c=*reinterpret_cast<volatile uint32_t *>(g15HangMmio+0xC000); g15E8[18]=c;
+  if(((c>>8)&0xFF)!=0xF0){++g15E8[38];g15E7Dead=1;__atomic_or_fetch(&g15E7Want,0x10U,__ATOMIC_RELAXED);g15E7Trig=7;}
+ }
  const bool catPend=g15E7CatN!=catDone;
  bool full=g15E7Dead || g15E7Want;
  uint32_t light=0;
@@ -19069,6 +19115,9 @@ static uint64_t g15WrapDidWake(void *acc) {
  // tampa voltou bem no modo 70; a recarga no despertar so entra se isto mostrar o GuC parado.
  if(g15Guc70E4 && g15HangMmio) {
   ++g15E8[17]; g15E8[18]=*reinterpret_cast<volatile uint32_t *>(g15HangMmio+0xC000);
+  // v4: 3 s depois (a Apple pode recarregar o GuC depois deste ponto), o g15E7Fire confere o READY; sem ele, recuperacao
+  // completa (recarga nossa + re-registro)
+  if(!g15E7HangPanic() && !checkKernelArgument("-wex-g15-guc70-noresync")){g15E8WakeCheck=1;g15E7Kick(3000,0);}
   if(auto c=g15Guc70CtbVa){g15Clf(c);__asm__ volatile("mfence":::"memory");g15E8[19]=c[0];g15E8[20]=c[1];}
   IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70E8",g15E8,sizeof(g15E8));
  }
