@@ -4503,12 +4503,36 @@ static uint64_t g15E8Now() {uint64_t n=0;absolutetime_to_nanoseconds(mach_absolu
 // do motor no G2H (contexto que estava no motor), 19 reservado.
 static uint32_t g15E8CatLog[8*20+4] {};
 static volatile uint32_t g15E8CatN {}, g15E8CatDone {};
+// 8b captura (02/12): estado do motor salvo pelo PROPRIO GuC antes do reset (i915 intel_guc_capture). As listas de
+// registradores ficam no ADS (capture_global/class/instance, g15Ads70Build); a saida vai para a secao de captura do log
+// do GuC (log: pagina de estados | debug 64K | crash 8K | captura 1M; estado da captura = 3o guc_log_buffer_state, 9 u32)
+// e o GuC avisa com o G2H 0x8002 (STATE_CAPTURE_NOTIFICATION). Aqui: copia o que foi escrito (read_ptr..write_ptr, ate
+// 16 KB, o mais recente) e avanca o read_ptr. G15Guc70Capture = [avisos, bytes, status, read, write, size, 2 livres] +
+// dados crus (decodificar com tools/macos-guc70-captura.py). -wex-g15-guc70-nocapture deixa as listas nulas.
+static uint32_t g15CapHdr[8] {}; static uint8_t g15CapBuf[16384]; static uint32_t g15CapLen {};
+static void g15CapGrab(uint32_t status) {
+ auto lg=g15Guc70LogVa; if(!lg)return;
+ auto st=lg+18;   // 3o estado (captura)
+ for(int i=0;i<9;i+=16)g15Clf(st+i); g15Clf(st); g15Clf(st+8); __asm__ volatile("mfence":::"memory");
+ const uint32_t rd=st[2], wr=st[3], sz=st[4]?st[4]:0x100000;
+ g15CapHdr[2]=status; g15CapHdr[3]=rd; g15CapHdr[4]=wr; g15CapHdr[5]=sz;
+ if(rd==wr || rd>=sz || wr>sz)return;
+ auto sec=reinterpret_cast<volatile uint8_t *>(lg)+0x1000+0x10000+0x2000;
+ const uint32_t n=(wr+sz-rd)%sz; const uint32_t take=n<sizeof(g15CapBuf)?n:static_cast<uint32_t>(sizeof(g15CapBuf));
+ const uint32_t from=(wr+sz-take)%sz;
+ for(uint32_t i=0;i<take;i+=64)g15Clf(sec+((from+i)%sz));
+ __asm__ volatile("mfence":::"memory");
+ for(uint32_t i=0;i<take;++i)g15CapBuf[i]=sec[(from+i)%sz];
+ g15CapLen=take; ++g15CapHdr[0]; g15CapHdr[1]=take;
+ st[2]=wr; g15Clf(st); __asm__ volatile("mfence":::"memory");
+}
 static void g15Ct70OnEvent(const uint32_t *msg) {
  const uint32_t a=msg[0]&0xFFFF; auto &e=g15E4Ev; ++e[0];
  if(g15SLOn() && (a==0x1002 || a==0x4600 || a==0x1008 || a==0x1009))   // v8e: resposta do GuC no mapa
   g15SLAdd(a==0x1002?15:a==0x4600?16:a==0x1008?17:18,0xFF,a==0x1009?msg[1]:0,0,a==0x1009?msg[2]:msg[1],0,a==0x1002?msg[2]:a==0x1009?msg[3]:0);
  if(a==0x1002){++e[1];if(msg[2]==1){++e[13];__atomic_sub_fetch(&g15E5PendOn,1,__ATOMIC_RELAXED);}else ++e[14];}
  else if(a==0x4600)++e[2];
+ else if(a==0x8002)g15CapGrab(msg[1]);   // captura do GuC (status: 0 ok, 1 sem espaco)
  else if(a==0x1008) {
   ++e[3];e[10]=msg[1]; ++g15E7[5]; g15E7[6]=msg[1];
   if(!g15E7HangPanic()){const uint32_t k=__atomic_fetch_add(&g15E7RstN,1,__ATOMIC_RELAXED);if(k<16)g15E7RstQ[k]=msg[1];g15E7Kick(0,0);}
@@ -5139,6 +5163,8 @@ static bool g15E4Tick() {
  IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70E7",g15E7,sizeof(g15E7));
  IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70E8",g15E8,sizeof(g15E8));IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70V8",g15V8C,sizeof(g15V8C));
  IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70StampIdx",g15SiStat,sizeof(g15SiStat));
+ if(g15CapHdr[0]){static uint8_t cap[32+sizeof(g15CapBuf)]; memcpy(cap,g15CapHdr,32); memcpy(cap+32,g15CapBuf,g15CapLen);
+  IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70Capture",cap,32+g15CapLen);}
  IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70V8h",g15V8HSt,sizeof(g15V8HSt));
  IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70Rps",g15E6Rps,sizeof(g15E6Rps));
  IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70Cls",g15E8Cls,sizeof(g15E8Cls));
@@ -5710,6 +5736,28 @@ static void g15Ads70Build(void *guc,volatile uint8_t *mmio) {
  // capture: tudo aponta para a pagina nula (cabecalho com 0 descritores)
  const uint32_t nul=base+capOff;
  for(int i=0;i<2;++i){for(int j=0;j<16;++j){b->ads.capture_instance[i][j]=nul;b->ads.capture_class[i][j]=nul;}b->ads.capture_global[i]=nul;}
+ // 8b captura: listas do PF como as do i915 para o Gen12 (xe_lp): global (absoluto), por instancia de motor (relativo a
+ // base do motor; o GuC soma a base), classe render (absoluto, SAMPLER/ROW_INSTDONE com steering da 1a DSS). Na mesma
+ // pagina, depois do cabecalho nulo (16 bytes).
+ if(!checkKernelArgument("-wex-g15-guc70-nocapture")) {
+  uint32_t dss=mmio?*reinterpret_cast<volatile uint32_t *>(mmio+0x913C):0, ss=0; if(dss && dss!=~0U)ss=static_cast<uint32_t>(__builtin_ctz(dss));
+  const uint32_t steer=(1U<<1)|((ss&0xF)<<20);
+  uint32_t o=capOff+16;
+  auto list=[&](const uint32_t *r,uint32_t n,uint32_t fl,uint32_t nfl)->uint32_t{
+   const uint32_t at=o; auto h=reinterpret_cast<uint32_t *>(va+o); h[0]=n;
+   auto e=reinterpret_cast<G15GucMmioReg70 *>(va+o+4);
+   for(uint32_t i=0;i<n;++i)e[i]={r[i],0,i>=n-nfl?fl:0U,0};
+   o+=4+n*sizeof(G15GucMmioReg70); o=(o+15)&~15U; return base+at;};
+  static const uint32_t glob[] {0xCEC4,0xCEB8,0xCEBC,0x43F4,0xCF68,0xA188};
+  static const uint32_t inst[] {0xB8,0xB4,0xB0,0x64,0x68,0x6C,0x70,0x140,0x168,0x110,0x1C0,0x74,0x5C,0x34,0x30,0x3C,0x9C,
+   0x29C,0x80,0xA8,0x78,0x60,0x38,0x3A8,0x234,0x238,0x180,0xD0,0x94};
+  static const uint32_t rcls[] {0x7100,0x7104,0x7108,0xE160,0xE164};   // os 2 ultimos com steering
+  const uint32_t gl=list(glob,6,0,0), il=list(inst,29,0,0), rl=list(rcls,5,steer,2);
+  b->ads.capture_global[0]=gl;
+  for(int c=0;c<4;++c)if(masks[c])b->ads.capture_instance[0][c]=il;
+  b->ads.capture_class[0][0]=rl;
+  g15CapHdr[7]=o-capOff;   // bytes usados na pagina de captura (rec[10..15] sao os parametros de boot)
+ }
  // etapa 6: regsets por motor (classe GuC, instancia) na pagina regOff
  if(!checkKernelArgument("-wex-g15-guc70-noregset")) {
   uint32_t dss=mmio?*reinterpret_cast<volatile uint32_t *>(mmio+0x913C):0; g15E6[6]=dss;
