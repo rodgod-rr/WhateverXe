@@ -5289,6 +5289,23 @@ static void g15E3Install(KernelPatcher &patcher,mach_vm_address_t address,size_t
    g15E3Entry(patcher,address,size,0x1ddbe,pRbd,reinterpret_cast<const void *>(g15StampRebind)),g15SiRcsOnly?" rcs":"");
   IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70StampIdxPatch",si);
  }
+ // 8b v8g: com GraphicsSchedulerSelect=4 o IntelAccelerator::start (0x27c90, "[RefFirmware] Forcing SingleChannelIndex=1")
+ // poe accel+0x1190 bits 15-16 = 1 (layout SCI: indice = cs, 10 stamps): todos os apps do motor num indice so, e com o
+ // serializeSubmission do IGScheduler4 isso e uma fila unica que o GuC 70 reordena (espera presa). O Info.plist do TGL
+ // tem SingleChannelIndex=0 e o IGGuC de producao roda assim (64 stamps, LUT normal). Aqui o "orq $0x8000" vira
+ // "orq $0": fica o 0 do Info.plist. -wex-g15-guc70-sci mantem o original.
+ if(e4 && !checkKernelArgument("-wex-g15-guc70-sci") && !checkKernelArgument("-wex-g15-guc70-nostampidx")) {
+  static const uint8_t f[21] {0x48,0xc7,0xc0,0xff,0x7f,0xfe,0xff,0x49,0x23,0x84,0x24,0x90,0x11,0x00,0x00,0x48,0x0d,0x00,0x80,0x00,0x00};
+  static const uint8_t r[21] {0x48,0xc7,0xc0,0xff,0x7f,0xfe,0xff,0x49,0x23,0x84,0x24,0x90,0x11,0x00,0x00,0x48,0x0d,0x00,0x00,0x00,0x00};
+  const char *res="Size";
+  if(size>=0x27c90+sizeof(f)) {
+   auto site=reinterpret_cast<uint8_t *>(address+0x27c90);
+   if(memcmp(site,f,sizeof(f)))res="Mismatch";
+   else {KernelPatcher::LookupPatch p {&kextIntelTGL,f,r,sizeof(f),1};patcher.applyLookupPatch(&p,site,sizeof(f)+1);patcher.clearError();
+    res=memcmp(site,r,sizeof(r))?"PatchFailed":"Ready";}
+  }
+  IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70SciPatch",res);
+ }
  const bool e4ok=!e4 || (g15E4Lock && g15Ct70RxLock && g15E4InvTlb==reinterpret_cast<void (*)(void *)>(address+0x20b0a));
  const char *st[5] {
   g15E3Entry(patcher,address,size,0x203e6,pCtb,reinterpret_cast<const void *>(g15E3RegCtb)),
