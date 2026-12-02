@@ -6832,7 +6832,7 @@ template<typename R> static void g15SemWSnap(int i,uint32_t b,uint32_t head,cons
 // CTX_TIMESTAMP; 46 SC_INSTDONE 47/48 SC_INSTDONE_EXTRA/2 49 SAMPLER_INSTDONE 50 ROW_INSTDONE 51 0xCEC4 52 0xCEB8
 // 53 0xCEBC 54 RC_STATE 55 ack forcewake GT; 56/57 RCS id|cls<<16|st<<24, pid; 58/59 BCS; 60 ENGINE_FAILURE vistos
 // 61 G2H vistos 62 ultimo classe<<8|inst. Decodificar com tools/macos-guc70-hangregs.py.
-static uint32_t g15Hr[2][64] {}; static uint32_t g15HrN {};
+static uint32_t g15Hr[2][64] {}; static uint32_t g15HrN {}; static uint32_t g15HrC[2][4][128] {};   // v8h10
 template<class R> static void g15HrSnap(R r,const uint32_t *ccid) {
  uint32_t *s=g15Hr[g15HrN?1:0]; bzero(s,64*4); ++g15HrN;
  uint64_t now=0; absolutetime_to_nanoseconds(mach_absolute_time(),&now);
@@ -6848,6 +6848,31 @@ template<class R> static void g15HrSnap(R r,const uint32_t *ccid) {
   s[56+2*i]=o.id|(static_cast<uint32_t>(o.cls)<<16)|(static_cast<uint32_t>(o.st)<<24); s[57+2*i]=o.pid; break;
  }
  s[60]=g15E4Ev[4]; s[61]=g15E4Ev[0]; s[62]=g15E7[8];
+ // v8h10: imagem (LRC) do contexto no RCS e dos contextos RCS ligados com trabalho pendente (quem deveria entrar). Por
+ // contexto, 128 u32: 0 id|cls<<16|st<<24|no-motor<<31, 1 pid, 2 lrc, 3 d0, 4 ts, 5 head e 6 tail da imagem, 7 tamanho do
+ // anel; 8..23 PPHWSP dw 0..15; 24..103 estado de registradores dw 0..79 (LRI do CONTEXT_CONTROL, anel, BB, PDPs);
+ // 104..119 anel a partir do head. Leitura depois do clflush (= o que esta na memoria). G15Guc70HangCtx = 2 x 4 x 128.
+ uint32_t (*c)[128]=g15HrC[g15HrN>1?1:0]; bzero(c,4*128*4); uint32_t nc=0;
+ auto put=[&](const G15E4Ctx &o,bool onEng) {
+  if(nc>=4)return; uint32_t *d=c[nc++];
+  d[0]=o.id|(static_cast<uint32_t>(o.cls)<<16)|(static_cast<uint32_t>(o.st&0x7F)<<24)|(onEng?0x80000000U:0);
+  d[1]=o.pid; d[2]=o.lrc; d[3]=o.d0; d[4]=o.ts;
+  g15E7Flush(o.cpu,0x40); g15E7Flush(o.cpu+0x1000/4,80*4);
+  for(int j=0;j<16;++j)d[8+j]=o.cpu[j];
+  for(int j=0;j<80;++j)d[24+j]=o.cpu[0x1000/4+j];
+  d[5]=o.cpu[0x1014/4]; d[6]=o.cpu[0x101C/4];
+  uint32_t sz=0; if(auto rg=g15E7Ring(&o,sz)) {
+   d[7]=sz; const uint32_t h=(d[5]&0x1FFFFC)&(sz-1); g15E7Flush(rg,sz);
+   for(int j=0;j<16;++j)d[104+j]=rg[((h+4*j)&(sz-1))/4];
+  }
+ };
+ const G15E4Ctx *on=nullptr;
+ if(ccid[0])for(uint32_t k=0;k<g15E4TabN;++k){auto &o=g15E4Tab[k];if(o.st && o.cpu && (o.cpu[0x1024/4]&~0xFFFU)==ccid[0]){on=&o;put(o,true);break;}}
+ for(uint32_t k=0;k<g15E4TabN && nc<4;++k) {
+  auto &o=g15E4Tab[k]; if(&o==on || o.st!=3 || o.cls!=0 || !o.cpu || !g15E7Alive(&o))continue;
+  g15E7Flush(o.cpu+0x1000/4,0x40);
+  if((o.cpu[0x1014/4]&0x1FFFFC)!=(o.cpu[0x101C/4]&0x1FFFF8))put(o,false);
+ }
 }
 struct G15E7Snap {uint32_t off,val;bool masked;};
 static G15E7Snap g15E7Snaps[320] {};
@@ -7140,6 +7165,7 @@ static void g15E7Fire(thread_call_param_t,thread_call_param_t) {
  IOLockUnlock(g15E4Lock);
  g15E8Signal();   // etapa 8: stamps concluidos (desregistro, banimento) avisados a Apple, fora da trava
  if(g15HrN)IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70HangRegs",g15Hr,sizeof(g15Hr));   // v8h9
+ if(g15HrN)IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70HangCtx",g15HrC,sizeof(g15HrC));   // v8h10
  IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70E7",g15E7,sizeof(g15E7));
  IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70E8",g15E8,sizeof(g15E8));IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70V8",g15V8C,sizeof(g15V8C));
 }
