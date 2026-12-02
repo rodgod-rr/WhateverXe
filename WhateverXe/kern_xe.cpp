@@ -4436,11 +4436,11 @@ static uint32_t g15E8[48] {};
 // em todo contexto pendente do indice, sempre que trabalho some (contexto solto/descartado, recuperacao, resync).
 // G15Guc70V8: 0 pulos, 1 dwords anulados, 2 esperas de serializacao vistas, 3 rebaixadas, 4 envios banidos
 // pulados, 5 Force pulados, 6 descartes pulados, 7 banidos pulados na recuperacao/resync
-static uint32_t g15V8C[8] {};
+static uint32_t g15V8C[10] {};   // v8c: 8 chutes (contexto no GuC com espera rebaixada), 9 chutes sem MODE_DONE
 static bool g15V8() {static int v=-1;if(v<0)v=checkKernelArgument("-wex-g15-guc70-noskip")?0:1;return v;}
 struct G15E4Ctx;
 static bool g15V8Ser(const struct G15E4Ctx *e,volatile uint32_t *ring,uint32_t p,uint32_t sz);
-static void g15V8RebaseAll();
+static void g15V8RebaseAll(bool kick=false);
 static void g15V8Skip(struct G15E4Ctx *e,uint32_t h,uint32_t t);
 // 8b v7 (02/12, panic de laco 10:48 sem CAT: BCS e RCS em MI_SEMAPHORE_WAIT, um esperando o sinal do outro). Na
 // recuperacao completa, antes do reset, por motor (RCS, BCS): IPEHR, ACTHD, RING_CTL, MI_MODE, o contexto no motor
@@ -4897,7 +4897,7 @@ static void g15E4Drop(G15E4Ctx *e,bool stamp=true) {
  if(stamp)g15E8DropStamp(e);   // etapa 8 (nao na troca de LRCA: a LRC velha pode estar solta): com o contexto fora do GuC (imagem salva), trabalho pendente = stamps concluidos
  if(e->hc==g15E4LastHc){g15E4LastHc=0;g15E4LastLrc=nullptr;}
  g15E4IdFree(e->id); g15E4Erase(e); --g15E4St[7]; ++g15E4St[5];
- if(stamp)g15V8RebaseAll();   // v8b: os stamps dele nao vem mais; quem esperava por eles e rebaixado
+ if(stamp)g15V8RebaseAll(true);   // v8b (v8c: com chute): os stamps dele nao vem mais; quem esperava por eles e rebaixado
 }
 static uint64_t g15E4Submit(void *,uint32_t uk,const uint32_t *desc,uint32_t cs,uint32_t,uint32_t,uint32_t tail) {
  static const uint32_t cls[6] {0,4,3,1,5,2};
@@ -6059,9 +6059,13 @@ static bool g15V8Ser(const G15E4Ctx *e,volatile uint32_t *ring,uint32_t p,uint32
  return true;
 }
 // v8b: rebaixa as esperas de serializacao de todo contexto vivo com trabalho pendente (depois que trabalho sumiu).
-static void g15V8RebaseAll() {
+// v8c (Galeria 11:50 com a v8b: a espera ja em execucao no motor nao rele o anel; so saia no ENGINE_FAILURE): com kick,
+// o contexto que estava no GuC (st 3) e teve espera rebaixada sai do motor (MODE_SET 0, imagem salva com o head na
+// espera) e volta (MODE_SET 1): o motor busca de novo o MI_SEMAPHORE_WAIT, ja com o valor novo.
+static void g15V8RebaseAll(bool kick) {
  if(!g15V8())return;
  for(uint32_t i=0;i<g15E4TabN;++i) {
+  const uint32_t before=g15V8C[3];
   auto &o=g15E4Tab[i]; if(!o.st || !o.cpu || !g15E7Alive(&o) || !g15E8Pending(&o))continue;
   uint32_t sz=0; auto ring=g15E7Ring(&o,sz); if(!ring)continue;
   uint32_t p=(o.cpu[0x1014/4]&0x1FFFFC)&(sz-1); const uint32_t end=(o.cpu[0x101C/4]&0x1FFFF8)&(sz-1);
@@ -6076,6 +6080,12 @@ static void g15V8RebaseAll() {
    if(len*4>rem)break;
    if(op==0x1C && len>=4)g15V8Ser(&o,ring,p,sz);
    p=(p+4*len)&(sz-1); rem-=4*len;
+  }
+  if(kick && g15V8C[3]!=before && o.st==3 && !g15E7Dead && !checkKernelArgument("-wex-g15-guc70-nokick")) {
+   g15E4Want(0x1002,o.id,0); const uint32_t q[3] {0x1001,o.id,0}; g15E4Send(q,3); g15E4Wait(0x1002,o.id); g15E4Want(0,0);
+   if(g15E7Dead){++g15V8C[9];return;}
+   o.st=1; ++g15V8C[8];
+   if(g15E8Pending(&o))g15E7Enable(&o);
   }
  }
 }
