@@ -6107,11 +6107,13 @@ static void g15V8RebaseAll(bool kick) {
 // (aux = slot antes), 7 rebaixamento (aux = novo), 8 chute, 9 recuperacao completa, 10 envio com o GuC parado (valor = tail),
 // 11 chegada (slot andou; aux = slot anterior), 12 contexto solto morrendo (sem anel). -wex-g15-guc70-nostamplog desliga.
 struct G15SL {uint32_t t,k,val,id,pid,slot,sent,aux;};
-static G15SL g15SL[2048]; static uint32_t g15SLN; static uint32_t g15SLLastW[64]; static uint32_t g15SLLastSlot[8];
+static G15SL g15SL[4096]; static uint32_t g15SLN;
+// v8d2: copia congelada do registro na 1a e na ultima recuperacao completa (a janela viva cobre so segundos de Galeria)
+static G15SL g15SLF[2][4096]; static uint32_t g15SLFN[2], g15SLFK; static uint32_t g15SLLastW[64]; static uint32_t g15SLLastSlot[8];
 static bool g15SLOn() {static int v=-1;if(v<0)v=checkKernelArgument("-wex-g15-guc70-nostamplog")?0:1;return v;}
 static void g15SLAdd(uint32_t kind,uint32_t idx,uint32_t cls,uint32_t val,uint32_t id,uint32_t pid,uint32_t aux) {
  const uint32_t n=__atomic_fetch_add(&g15SLN,1,__ATOMIC_RELAXED);
- G15SL &x=g15SL[n&2047];
+ G15SL &x=g15SL[n&4095];
  x.t=static_cast<uint32_t>(g15E8Now()/1000000ULL); x.k=(kind&0xFF)|((idx&0xFF)<<8)|((cls&0xFF)<<16);
  x.val=val; x.id=id; x.pid=pid; x.aux=aux; x.slot=0; x.sent=0;
  auto accel=g15E7Accel; auto em=accel?*reinterpret_cast<uint8_t *const *>(accel+0x380):nullptr;
@@ -6119,6 +6121,10 @@ static void g15SLAdd(uint32_t kind,uint32_t idx,uint32_t cls,uint32_t val,uint32
   auto slots=*reinterpret_cast<volatile uint32_t *volatile **>(em+0x28);
   if(slots && slots[idx])x.slot=*slots[idx];
   x.sent=*reinterpret_cast<volatile uint32_t *>(em+0xFC+static_cast<size_t>(idx)*24);
+ }
+ if(kind==9) {   // congela: 0 = primeira recuperacao, 1 = a mais recente
+  const uint32_t f=g15SLFK++?1:0;
+  memcpy(g15SLF[f],g15SL,sizeof(g15SL)); g15SLFN[f]=n+1;
  }
 }
 static uint64_t g15SLBase(const G15E4Ctx *e) {
@@ -6173,14 +6179,17 @@ static void g15SLSample() {
  auto slots=*reinterpret_cast<volatile uint32_t *volatile **>(em+0x28); if(!slots)return;
  for(uint32_t i=0;i<8;++i){if(!slots[i])continue;const uint32_t v=*slots[i];if(v!=g15SLLastSlot[i]){g15SLAdd(11,i,0,v,0,0,g15SLLastSlot[i]);g15SLLastSlot[i]=v;}}
 }
-static bool g15SLSerialize(void *,void *,OSSerialize *serializer) {
- static G15SL out[2049];
- const uint32_t n=__atomic_load_n(&g15SLN,__ATOMIC_RELAXED), c=n<2048?n:2048;
+static bool g15SLOut(const G15SL *src,uint32_t n,OSSerialize *serializer) {
+ static G15SL out[4097];
+ const uint32_t c=n<4096?n:4096;
  out[0]=G15SL{n,c,0,0,0,0,0,0};
- for(uint32_t j=0;j<c;++j)out[1+j]=g15SL[(n-c+j)&2047];
+ for(uint32_t j=0;j<c;++j)out[1+j]=src[(n-c+j)&4095];
  auto data=OSData::withBytes(out,sizeof(G15SL)*(1+c));if(!data)return false;
  const bool ok=data->serialize(serializer);data->release();return ok;
 }
+static bool g15SLSerialize(void *,void *,OSSerialize *serializer) {return g15SLOut(g15SL,__atomic_load_n(&g15SLN,__ATOMIC_RELAXED),serializer);}
+static bool g15SLSerialize1(void *,void *,OSSerialize *serializer) {return g15SLOut(g15SLF[0],g15SLFN[0],serializer);}
+static bool g15SLSerialize2(void *,void *,OSSerialize *serializer) {return g15SLOut(g15SLF[1],g15SLFN[1],serializer);}
 // v8: anula o anel de h ate t menos stamps/interrupcoes/PIPE_CONTROL e a espera de serializacao (rebaixada, g15V8Ser).
 static void g15V8Skip(G15E4Ctx *e,uint32_t h,uint32_t t) {
  uint32_t sz=0; auto ring=g15E7Ring(e,sz); if(!ring)return;
@@ -15976,6 +15985,12 @@ bool XE::processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_add
 			}
 			if(auto live=OSSerializer::forTarget(nullptr,g15SLSerialize)) {   // G15 v8d
 				IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70StampLog",live);live->release();
+			}
+			if(auto live=OSSerializer::forTarget(nullptr,g15SLSerialize1)) {
+				IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70StampLog1",live);live->release();
+			}
+			if(auto live=OSSerializer::forTarget(nullptr,g15SLSerialize2)) {
+				IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70StampLog2",live);live->release();
 			}
 			if(auto live=OSSerializer::forTarget(nullptr,g15CtxWaSerialize)) {
 				IORegistryEntry::getRegistryRoot()->setProperty("G15CtxWaLive",live);live->release();
