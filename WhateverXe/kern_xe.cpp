@@ -5041,9 +5041,20 @@ static void g15E4Run(G15E4Ctx *e,uint32_t tail) {
  }
 }
 // IGScheduler4::cleanupSharedPrivateData(this, hc): original = invalidateTLB(guc) + DetachContextDescFromGucContext (33).
+// v8h7 (02/12): o Detach NAO e codigo morto. O initSharedPrivateData (sem gancho) faz o Attach: aloca uma vaga na
+// tabela de contextos da Apple (allocContextId, ate 0x400 contextos GuC 33 com as entradas de 72 bytes no buffer
+// guc+0x68) e poe o LRCA no hash guc+0xa30. O coletor (IGGarbageCollector, 1 s) so solta um contexto quando
+// IGHardwareContext::check -> IGScheduler4::isContextIdle -> IGHardwareGuC::isKmdContextIdle diz ocioso: LRCA no hash e
+// campo +0x50 da entrada = 0; LRCA fora do hash = "ocupado" para sempre. Sem o Detach as vagas nunca voltavam: com
+// ~42 mil contextos a tabela enchia, o Attach dos novos falhava e NENHUM contexto novo era mais coletado (acumulo de
+// contextos de processos mortos -> IDs do GuC 70 esgotados -> panic; Galerias de 02/12). O Detach so mexe em memoria
+// (hash, releaseContextId, sem MMIO nem H2G). -wex-g15-guc70-nodetach volta ao comportamento antigo.
+static void (*g15E4Detach)(void *,const void *) {};
+static uint32_t g15E4DetachN {};
 static void g15E4Free(void *sched,const uint8_t *hc) {
  void *guc=sched?*reinterpret_cast<void *const *>(static_cast<const uint8_t *>(sched)+0x488):nullptr;
  if(guc && g15E4InvTlb)g15E4InvTlb(guc);
+ if(guc && hc && g15E4Detach){g15E4Detach(guc,hc+0x89);++g15E4DetachN;}
  IOLockLock(g15E4Lock);
  ++g15E4St[4];
  if(auto e=g15E4FindAny(reinterpret_cast<uint64_t>(hc)))g15E4Drop(e); else ++g15E4St[14];
@@ -5290,7 +5301,8 @@ extern "C" __attribute__((used)) void g15E7PreFree(const uint8_t *hc) {
 }
 // v8h5: censo da tabela (a cada 10 s, G15Guc70Tab): 0 entradas, 1 st1, 2 st3, 3 st5, 4 ociosas (head = tail na LRC),
 // 5 retidas no host, 6 sem envio ha mais de 60 s, 7 pid morto, 8 fora do top 4, 9 achadas so pela varredura, 10 frees
-// (IGHardwareContext::free), 11 frees com entrada, 12..19 top 4 (pid, entradas), 20 mais antigo (s sem envio)
+// (IGHardwareContext::free), 11 frees com entrada, 12..19 top 4 (pid, entradas), 20 mais antigo (s sem envio),
+// 21 Detach da Apple chamados (v8h7), 22 Detach resolvido
 static uintptr_t g15E4ProcFind {}, g15E4ProcRele {};
 static uint32_t g15E4Tab2[24] {};
 static void g15E4Census() {
@@ -5312,7 +5324,7 @@ static void g15E4Census() {
   if(k<4){pid[k]=e.pid;++cnt[k];} else ++t[8];
  }
  IOLockUnlock(g15E4Lock);
- t[9]=g15E4ScanHit; t[10]=g15E7PreN; t[11]=g15E7PreHit;
+ t[9]=g15E4ScanHit; t[10]=g15E7PreN; t[11]=g15E7PreHit; t[21]=g15E4DetachN; t[22]=g15E4Detach?1:0;   // v8h7
  for(uint32_t k=0;k<4;++k){t[12+2*k]=pid[k];t[13+2*k]=cnt[k];}
  memcpy(g15E4Tab2,t,sizeof(t));
  // v8h6: primeiro censo com 150+ contextos de pid morto congela o registro de stamps (os ~10 s antes do acumulo)
@@ -5362,6 +5374,13 @@ static void g15E3Install(KernelPatcher &patcher,mach_vm_address_t address,size_t
   g15E5Req=checkKernelArgument("-wex-g15-guc70-e4req");
   g15E4InvTlb=reinterpret_cast<void (*)(void *)>(patcher.solveSymbol<mach_vm_address_t>(kextIntelTGL.loadIndex,
    "__ZN13IGHardwareGuC13invalidateTLBEv",address,size)); patcher.clearError();
+  if(!checkKernelArgument("-wex-g15-guc70-nodetach")) {   // v8h7
+   const auto d=patcher.solveSymbol<mach_vm_address_t>(kextIntelTGL.loadIndex,
+    "__ZN13IGHardwareGuC31DetachContextDescFromGucContextERK21SGfxContextDescriptor",address,size); patcher.clearError();
+   static const uint8_t pro[] {0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53};
+   if(d==address+0x22102 && !memcmp(reinterpret_cast<void *>(d),pro,sizeof(pro)))
+    g15E4Detach=reinterpret_cast<void (*)(void *,const void *)>(d);
+  }
   g15E4ProcName=patcher.solveSymbol(KernelPatcher::KernelID,"_proc_name"); patcher.clearError();
   g15E4SelfPid=patcher.solveSymbol(KernelPatcher::KernelID,"_proc_selfpid"); patcher.clearError();   // etapa 8
   g15E4ProcFind=patcher.solveSymbol(KernelPatcher::KernelID,"_proc_find"); patcher.clearError();   // v8h5: censo
