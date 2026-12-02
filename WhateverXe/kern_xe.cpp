@@ -4450,6 +4450,7 @@ static void g15SLAdd(uint32_t kind,uint32_t idx,uint32_t cls,uint32_t val,uint32
 static void g15SLSubmit(struct G15E4Ctx *e,uint32_t from,uint32_t to,uint32_t cls);
 static void g15SLDrop(struct G15E4Ctx *e,bool stamp);
 static void g15SLSample();
+static void g15SLEmDump();   // v8h6
 static bool g15SLOn();
 static void g15V8NoSerial();
 static void g15V8Skip(struct G15E4Ctx *e,uint32_t h,uint32_t t);
@@ -5314,6 +5315,10 @@ static void g15E4Census() {
  t[9]=g15E4ScanHit; t[10]=g15E7PreN; t[11]=g15E7PreHit;
  for(uint32_t k=0;k<4;++k){t[12+2*k]=pid[k];t[13+2*k]=cnt[k];}
  memcpy(g15E4Tab2,t,sizeof(t));
+ // v8h6: primeiro censo com 150+ contextos de pid morto congela o registro de stamps (os ~10 s antes do acumulo)
+ static bool frozen {};
+ if(t[7]>=150 && !frozen && g15SLOn()){frozen=true; g15SLAdd(22,0xFF,0,t[7],t[0],0,t[20]);}
+ g15SLEmDump();
  IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70Tab",g15E4Tab2,sizeof(g15E4Tab2));
 }
 extern "C" void g15E7FreeThunk();
@@ -6320,7 +6325,7 @@ static void g15SLAdd(uint32_t kind,uint32_t idx,uint32_t cls,uint32_t val,uint32
   if(slots && slots[idx])x.slot=*slots[idx];
   x.sent=*reinterpret_cast<volatile uint32_t *>(em+0xFC+static_cast<size_t>(idx)*24);
  }
- if(kind==9) {   // congela: 0 = primeira recuperacao, 1 = a mais recente
+ if(kind==9 || kind==22) {   // congela: 0 = primeira recuperacao/acumulo, 1 = a mais recente (v8h6: 22 = acumulo de contextos)
   const uint32_t f=g15SLFK++?1:0;
   memcpy(g15SLF[f],g15SL,sizeof(g15SL)); g15SLFN[f]=n+1;
  }
@@ -6376,6 +6381,18 @@ static void g15SLSample() {
  auto accel=g15E7Accel; auto em=accel?*reinterpret_cast<uint8_t *const *>(accel+0x380):nullptr; if(!em)return;
  auto slots=*reinterpret_cast<volatile uint32_t *volatile **>(em+0x28); if(!slots)return;
  for(uint32_t i=0;i<8;++i){if(!slots[i])continue;const uint32_t v=*slots[i];if(v!=g15SLLastSlot[i]){g15SLAdd(11,i,0,v,0,0,g15SLLastSlot[i]);g15SLLastSlot[i]=v;}}
+}
+// v8h6: estado da maquina de eventos da Apple por indice (em+0xF0, 24 bytes cada; o enviado fica em +0xC) e o slot
+// (G15Guc70Em: 8 x [slot, 6 u32]). Contextos mortos acumulando com os slots andando = a Apple parou de aposentar stamps?
+static uint32_t g15SLEm[8*7] {};
+static void g15SLEmDump() {
+ auto accel=g15E7Accel; auto em=accel?*reinterpret_cast<uint8_t *const *>(accel+0x380):nullptr; if(!em)return;
+ auto slots=*reinterpret_cast<volatile uint32_t *volatile **>(em+0x28);
+ for(uint32_t i=0;i<8;++i) {
+  g15SLEm[7*i]=slots && slots[i]?*slots[i]:0;
+  for(uint32_t j=0;j<6;++j)g15SLEm[7*i+1+j]=*reinterpret_cast<volatile uint32_t *>(em+0xF0+24*i+4*j);
+ }
+ IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70Em",g15SLEm,sizeof(g15SLEm));
 }
 static bool g15SLOut(const G15SL *src,uint32_t n,OSSerialize *serializer) {
  static G15SL out[4097];
