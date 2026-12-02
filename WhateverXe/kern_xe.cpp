@@ -6353,7 +6353,7 @@ static bool g15V8hWait(const G15E4Ctx *e,uint32_t from,uint32_t to,volatile uint
  ring=g15E7Ring(e,sz); const uint64_t base=g15SLBase(e); const int32_t idx=g15E8Idx(e);
  if(!ring || !base || idx<0)return false;
  p=(from&0x1FFFFC)&(sz-1); const uint32_t end=(to&0x1FFFF8)&(sz-1);
- uint32_t rem=(end+sz-p)&(sz-1); if(rem>256)rem=256;   // a espera vem no comeco do trecho (LRI 0x2244, espera, LRI)
+ uint32_t rem=(end+sz-p)&(sz-1); if(rem>16384)rem=16384;   // v8h4: o trecho inteiro (no 1o envio de um contexto a espera vem depois do preparo)
  for(uint32_t x=0;x<rem+64;x+=64)g15Clf(reinterpret_cast<volatile uint8_t *>(ring)+(((p&~63U)+x)&(sz-1)));
  __asm__ volatile("mfence":::"memory");
  const uint64_t want=base+static_cast<uint64_t>(idx)*64;
@@ -6363,11 +6363,12 @@ static bool g15V8hWait(const G15E4Ctx *e,uint32_t from,uint32_t to,volatile uint
   else if(ty==2 || ty==3)len=(w&0xFF)+2;
   else return false;
   if(len*4>rem)return false;
-  if(op==0x1C && len>=4) {
-   const uint64_t a=(ring[((p+8)&(sz-1))/4]|(static_cast<uint64_t>(ring[((p+12)&(sz-1))/4]&0xFFFF)<<32))&~3ULL;
-   if(a==want){d=ring[((p+4)&(sz-1))/4];return true;}
-  }
-  if(ty==3 || (ty==0 && op==0x31))return false;   // chegou a 3D/batch sem espera: nao e trecho serializado
+  auto at=[&](uint32_t k){return ring[((p+4*k)&(sz-1))/4];};
+  auto a64=[&](uint32_t lo){return (at(lo)|(static_cast<uint64_t>(at(lo+1)&0xFFFF)<<32))&~3ULL;};
+  if(op==0x1C && len>=4 && a64(2)==want){d=at(1);return true;}
+  // v8h4: o proprio trecho escreve no indice antes de esperar -> nao retem (a espera pode depender dele mesmo)
+  if((ty==3 && (w&0xFFFF0000U)==0x7A000000U && len>=6 && ((at(1)>>14)&3)==1 && a64(2)==want) ||
+     (ty==0 && (op==0x26 || op==0x20) && len>=4 && a64(1)==want))return false;
   p=(p+4*len)&(sz-1); rem-=4*len;
  }
  return false;
