@@ -4793,7 +4793,7 @@ __attribute__((noreturn,noinline)) static void g15E3Submit(void *,uint32_t uk,co
 // IGHardwareContext::free antes de soltar a LRC) -> invalidateTLB da Apple (MMIO 0xCEE8) + MODE_SET disable/MODE_DONE +
 // DEREGISTER_CONTEXT/DONE (guc_lrc_desc_unpin exige o contexto desligado). LRCA mudou no mesmo hc -> idem antes do novo
 // registro. Tudo sob um IOLock (o submitWorkItem original ja bloqueia com thread_block). Qualquer falha panica com o estado.
-struct G15E4Ctx {uint64_t hc; uint32_t lrc; uint16_t id; uint8_t cls, st; volatile uint32_t *cpu; uint32_t d0, sh, pid;};   // etapa 8: pid do ultimo envio (proc_selfpid)
+struct G15E4Ctx {uint64_t hc; uint32_t lrc; uint16_t id; uint8_t cls, st; volatile uint32_t *cpu; uint32_t d0, sh, pid, ts;};   // v8h5: ts = segundo do ultimo envio   // etapa 8: pid do ultimo envio (proc_selfpid)
    // etapa 7 v2: sh = head da imagem na ultima recuperacao (1 = nenhum)   // etapa 7: d0 = dw0 do descritor (re-registro); st 5 = a registrar   // st: 0 vazio, 1 registrado, 3 ligado; cpu = LRC
 static constexpr uint32_t g15E4TabN=8192, g15E4IdN=4096;
 static G15E4Ctx g15E4Tab[g15E4TabN] {};
@@ -4815,6 +4815,14 @@ static G15E4Ctx *g15E4Find(uint64_t hc) {
   if(!g15E4Tab[i].st)return nullptr;
   if(g15E4Tab[i].hc==hc)return &g15E4Tab[i];
  }
+ return nullptr;
+}
+// v8h5: free que a sondagem nao achou -> varredura linear. Achar aqui = tabela corrompida (entrada fora da cadeia); conta e
+// solta mesmo assim. Prova se os contextos acumulados sao vazamento nosso (G15Guc70Tab[9]).
+static uint32_t g15E4ScanHit {};
+static G15E4Ctx *g15E4FindAny(uint64_t hc) {
+ if(auto e=g15E4Find(hc))return e;
+ for(uint32_t i=0;i<g15E4TabN;++i)if(g15E4Tab[i].st && g15E4Tab[i].hc==hc){++g15E4ScanHit;return &g15E4Tab[i];}
  return nullptr;
 }
 static G15E4Ctx *g15E4Insert(uint64_t hc) {
@@ -4978,6 +4986,7 @@ static uint64_t g15E4Submit(void *,uint32_t uk,const uint32_t *desc,uint32_t cs,
  s[12]=e->id; g15E4LastHc=key; g15E4LastLrc=lrc; e->cpu=lrc; e->d0=d0;
  if(g15E4SelfPid) {   // etapa 8: dono do envio (o submit roda na thread do app; 0 = kernel)
   const int p=reinterpret_cast<int (*)()>(g15E4SelfPid)();
+  e->ts=static_cast<uint32_t>(g15E8Now()/1000000000ULL);
   if(p>0){e->pid=static_cast<uint32_t>(p);if(s[15] && e->pid==s[15])g15E8WsTask=*reinterpret_cast<void *const *>(hc+0x58);}
  }
  if(g15V8HSt[5] && g15V8hHeld(e) && (g15E7Dead || (g15E8BanN && g15E8IsBanned(e))))g15V8hReleaseAll();   // v8h
@@ -5036,7 +5045,7 @@ static void g15E4Free(void *sched,const uint8_t *hc) {
  if(guc && g15E4InvTlb)g15E4InvTlb(guc);
  IOLockLock(g15E4Lock);
  ++g15E4St[4];
- if(auto e=g15E4Find(reinterpret_cast<uint64_t>(hc)))g15E4Drop(e); else ++g15E4St[14];
+ if(auto e=g15E4FindAny(reinterpret_cast<uint64_t>(hc)))g15E4Drop(e); else ++g15E4St[14];
  IOLockUnlock(g15E4Lock);
 }
 // Etapa 5: interrupcao GuC->host. A Apple ja liga o GUC2HOST no hardware (IGInterruptBridge::enableInterrupts grava
@@ -5143,6 +5152,7 @@ static void g15E6Tick(volatile uint8_t *m) {
  IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70E6Wa",g15E6Wa,sizeof(g15E6Wa));
  IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70E6",g15E6,sizeof(g15E6));
 }
+static void g15E4Census();   // v8h5
 static bool g15E4Tick() {
  auto &s=g15E4St; ++s[16];
  auto m=g15HangMmio;
@@ -5174,6 +5184,7 @@ static bool g15E4Tick() {
  g15V8NoSerial();   // v8e
  s[23]=static_cast<uint32_t>(g15E5PendOn); s[27]=r(0x190038); s[28]=r(0x1900E8); s[29]=r(0x130044); s[30]=r(0xA188);
  IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70E4St",s,sizeof(g15E4St));
+ g15E4Census();
  IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70E4Ev",g15E4Ev,sizeof(g15E4Ev));
  IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70E5Rx",g15Ct70Rx,sizeof(g15Ct70Rx));
  if(!s[0])g15E4Panic("vigia: nenhum submit",s[16],0,0);
@@ -5272,9 +5283,38 @@ extern "C" __attribute__((used)) void g15E7PreFree(const uint8_t *hc) {
  ++g15E7PreN;
  if(!g15E4Lock || !hc)return;
  IOLockLock(g15E4Lock);
- if(auto e=g15E4Find(reinterpret_cast<uint64_t>(hc))){++g15E7PreHit;g15E4Drop(e);}
+ if(auto e=g15E4FindAny(reinterpret_cast<uint64_t>(hc))){++g15E7PreHit;g15E4Drop(e);}
  IOLockUnlock(g15E4Lock);
  g15E7[39]=g15E7PreHit;
+}
+// v8h5: censo da tabela (a cada 10 s, G15Guc70Tab): 0 entradas, 1 st1, 2 st3, 3 st5, 4 ociosas (head = tail na LRC),
+// 5 retidas no host, 6 sem envio ha mais de 60 s, 7 pid morto, 8 fora do top 4, 9 achadas so pela varredura, 10 frees
+// (IGHardwareContext::free), 11 frees com entrada, 12..19 top 4 (pid, entradas), 20 mais antigo (s sem envio)
+static uintptr_t g15E4ProcFind {}, g15E4ProcRele {};
+static uint32_t g15E4Tab2[24] {};
+static void g15E4Census() {
+ uint32_t t[24] {};
+ if(!g15E4Lock || !IOLockTryLock(g15E4Lock))return;
+ const uint32_t now=static_cast<uint32_t>(g15E8Now()/1000000000ULL);
+ uint32_t pid[4] {}, cnt[4] {};
+ for(uint32_t i=0;i<g15E4TabN;++i) {
+  auto &e=g15E4Tab[i]; if(!e.st)continue; ++t[0];
+  if(e.st==1)++t[1]; else if(e.st==3)++t[2]; else if(e.st==5)++t[3];
+  if(e.cpu){g15Clf(e.cpu+0x1000/4); __asm__ volatile("mfence":::"memory"); if((e.cpu[0x1014/4]&0x1FFFFC)==(e.cpu[0x101C/4]&0x1FFFF8))++t[4];}
+  if(g15V8HSt[5] && g15V8hHeld(&e))++t[5];
+  const uint32_t age=e.ts&&now>=e.ts?now-e.ts:0; if(age>60)++t[6]; if(age>t[20])t[20]=age;
+  if(g15E4ProcFind && e.pid) {
+   void *pr=reinterpret_cast<void *(*)(int)>(g15E4ProcFind)(static_cast<int>(e.pid));
+   if(!pr)++t[7]; else if(g15E4ProcRele)reinterpret_cast<int (*)(void *)>(g15E4ProcRele)(pr);
+  }
+  uint32_t k=0; while(k<4 && cnt[k] && pid[k]!=e.pid)++k;
+  if(k<4){pid[k]=e.pid;++cnt[k];} else ++t[8];
+ }
+ IOLockUnlock(g15E4Lock);
+ t[9]=g15E4ScanHit; t[10]=g15E7PreN; t[11]=g15E7PreHit;
+ for(uint32_t k=0;k<4;++k){t[12+2*k]=pid[k];t[13+2*k]=cnt[k];}
+ memcpy(g15E4Tab2,t,sizeof(t));
+ IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70Tab",g15E4Tab2,sizeof(g15E4Tab2));
 }
 extern "C" void g15E7FreeThunk();
 __asm__(
@@ -5319,6 +5359,8 @@ static void g15E3Install(KernelPatcher &patcher,mach_vm_address_t address,size_t
    "__ZN13IGHardwareGuC13invalidateTLBEv",address,size)); patcher.clearError();
   g15E4ProcName=patcher.solveSymbol(KernelPatcher::KernelID,"_proc_name"); patcher.clearError();
   g15E4SelfPid=patcher.solveSymbol(KernelPatcher::KernelID,"_proc_selfpid"); patcher.clearError();   // etapa 8
+  g15E4ProcFind=patcher.solveSymbol(KernelPatcher::KernelID,"_proc_find"); patcher.clearError();   // v8h5: censo
+  g15E4ProcRele=patcher.solveSymbol(KernelPatcher::KernelID,"_proc_rele"); patcher.clearError();
   // etapa 7: imagem limpa do contexto (restoreFromSafeImage + PDPs + registradores do anel, como o reset do host)
   g15E7BeginReset=reinterpret_cast<void (*)(void *)>(patcher.solveSymbol<mach_vm_address_t>(kextIntelTGL.loadIndex,
    "__ZN17IGHardwareContext10beginResetEv",address,size)); patcher.clearError();
