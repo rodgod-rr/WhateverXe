@@ -6341,7 +6341,7 @@ static void g15V8Skip(G15E4Ctx *e,uint32_t h,uint32_t t) {
 // (a cada envio e a cada 1 ms enquanto houver retido) solta trecho a trecho quando o slot chega: a espera ja satisfeita
 // nao prende o motor. Espera retida ha mais de 100 ms passa pelo g15V8Ser (valor de contexto morto -> rebaixa). Recuperacao,
 // restart, troca de LRCA/solta e recarga soltam tudo antes (o caminho antigo enxerga o anel inteiro). -wex-g15-guc70-nohold.
-struct G15V8H {uint64_t hc; uint32_t tail, n; uint64_t t0, tser; uint32_t seg[60];};   // hc: a tabela G15E4Ctx desloca no erase
+struct G15V8H {uint64_t hc; uint32_t tail, n; uint64_t t0, tser; uint32_t seg[512];};   // v8h3: 512 (60 enchia na Galeria)   // hc: a tabela G15E4Ctx desloca no erase
 static G15V8H g15V8H[64]; static uint32_t g15V8HN;   // g15V8hSerNow: um contexto saiu (valores podem ter se perdido)
 static bool g15V8hOn() {static int v=-1;if(v<0)v=checkKernelArgument("-wex-g15-guc70-nohold")?0:1;return v;}
 static G15V8H *g15V8hFind(const G15E4Ctx *e) {for(uint32_t i=0;i<g15V8HN;++i)if(g15V8H[i].hc==e->hc)return &g15V8H[i];return nullptr;}
@@ -6385,8 +6385,8 @@ static void g15V8hDel(G15V8H *h) {*h=g15V8H[--g15V8HN]; g15V8HSt[5]=g15V8HN;}
 // trecho novo [from,tail) de e: retem? (sob g15E4Lock)
 static bool g15V8hTry(G15E4Ctx *e,uint32_t from,uint32_t tail) {
  if(auto h=g15V8HN?g15V8hFind(e):nullptr) {
-  if(h->n<60){h->seg[h->n++]=from; h->tail=tail; ++g15V8HSt[1]; return true;}
-  g15V8hDel(h); ++g15V8HSt[7]; return false;   // cheio: tudo vai direto agora (como antes da v8h)
+  if(h->n<512){h->seg[h->n++]=from; h->tail=tail; ++g15V8HSt[1]; return true;}
+  h->tail=tail; ++g15V8HSt[7]; return true;   // v8h3 cheio: junta ao ultimo trecho (nunca solta espera nao satisfeita)
  }
  volatile uint32_t *ring; uint32_t sz=0,p=0,d=0;
  if(!g15V8hWait(e,from,tail,ring,sz,p,d) || g15V8hReady(e,d))return false;
