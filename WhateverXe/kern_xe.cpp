@@ -4415,7 +4415,9 @@ static bool g15E7HangPanic() {static int v=-1;if(v<0)v=checkKernelArgument("-wex
 // v4: 36 recargas do GuC vistas (registerCommandTransportBuffers depois do boot), 37 contextos re-registrados nelas,
 // 38 c000 no despertar sem READY (recuperacao completa pedida), 39 golden refeitos (ADS novo)
 // v5: 40 systemWillSleep, 41 c000 ao dormir, 42 registerCommandTransportBuffers ate agora, 43 ganchos de repouso do modo 70
-static uint32_t g15E8[44] {};
+// 8b: 44 desregistros pendentes sem conclusao (-wex-g15-guc70-nodropstamp), 45 CAT resolvidos no registro, 46 CAT com a VA
+// no batch pendente ou no BBADDR, 47 CAT em PDE/PDP/PML4 (tipo != 0: tabela inteira solta)
+static uint32_t g15E8[48] {};
 static volatile uint32_t g15E8WakeCheck {};
 static uint32_t g15E8Cls[4] {};   // envios por classe GuC (render, video, videoenhance, copia): G15Guc70Cls
 static uintptr_t g15E4SelfPid {};
@@ -4426,7 +4428,19 @@ static G15E8Task g15E8Ban[8] {}, g15E8Strike[16] {};
 static uint32_t g15E8BanN {};
 static char g15E8BanName[32] {};
 static bool g15E8Off() {static int v=-1;if(v<0)v=checkKernelArgument("-wex-g15-guc70-noban")?1:0;return v;}
+// Etapa 8b (02/12): so a conclusao de stamps no desregistro (g15E8DropStamp) desligada, o resto da etapa 8 fica
+static bool g15E8NoDrop() {static int v=-1;if(v<0)v=checkKernelArgument("-wex-g15-guc70-nodropstamp")?1:0;return v;}
 static uint64_t g15E8Now() {uint64_t n=0;absolutetime_to_nanoseconds(mach_absolute_time(),&n);return n;}
+// Etapa 8b: registro por CAT error (G15Guc70Cat = 8 entradas de 20 dw, a mais nova em k%8; dw 0 do bloco extra = total).
+// No G2H (so MMIO): 0 id GuC, 1 RING_FAULT 0xCEC4 (b0 valido, b2:1 tipo 0 PTE/1 PDE/2 PDP/3 PML4, b10:3 fonte, b14:12
+// classe), 2 FAULT_TLB_DATA0 0xCEB8 (VA>>12), 3 DATA1 0xCEBC (b3:0 VA 47:44, b4 GGTT), 4 ACTHD, 5 ACTHD_UDW, 6 BBADDR,
+// 7 BBADDR_UDW, 8 IPEHR, 9 INSTDONE, 10 ms desde o boot; o valido do 0xCEC4 e limpo (cada CAT com o endereco dele; i915
+// gen8_clear_error_registers). Na recuperacao (sob g15E4Lock): 11 pid, 12 RING_START da imagem, 13 1o MI_BATCH_BUFFER_START
+// pendente (baixo), 14 alto | n de BB_START << 16, 15 onde cai a VA: 1 no batch pendente (+1 MB), 2 no BBADDR do motor
+// (+1 MB), 3 no anel (GGTT), 0 nenhum, 0xFF contexto sumido; 16/17 PDP0 (PML4) da imagem (baixo, alto), 18 RING_START
+// do motor no G2H (contexto que estava no motor), 19 reservado.
+static uint32_t g15E8CatLog[8*20+4] {};
+static volatile uint32_t g15E8CatN {}, g15E8CatDone {};
 static void g15Ct70OnEvent(const uint32_t *msg) {
  const uint32_t a=msg[0]&0xFFFF; auto &e=g15E4Ev; ++e[0];
  if(a==0x1002){++e[1];if(msg[2]==1){++e[13];__atomic_sub_fetch(&g15E5PendOn,1,__ATOMIC_RELAXED);}else ++e[14];}
@@ -4452,7 +4466,17 @@ static void g15Ct70OnEvent(const uint32_t *msg) {
  }
  else if(a==0x6000) {
   ++g15E7[0]; g15E7[1]=msg[1];
-  if(auto m=g15HangMmio){auto r=[&](uint32_t o){return *reinterpret_cast<volatile uint32_t *>(m+o);};g15E7[2]=r(0xCEC4);g15E7[3]=r(0xCEB8);g15E7[4]=r(0xCEBC);}
+  if(auto m=g15HangMmio){auto r=[&](uint32_t o){return *reinterpret_cast<volatile uint32_t *>(m+o);};g15E7[2]=r(0xCEC4);g15E7[3]=r(0xCEB8);g15E7[4]=r(0xCEBC);
+   // etapa 8b: registro do CAT (ver g15E8CatLog)
+   const uint32_t ck=__atomic_fetch_add(&g15E8CatN,1,__ATOMIC_RELAXED); uint32_t *c=&g15E8CatLog[(ck%8)*20];
+   static const uint32_t cb[4] {0x2000,0x1C0000,0x1C8000,0x22000};   // classe da falha -> base do motor
+   const uint32_t f=g15E7[2], b=cb[(f>>12)&3];
+   c[0]=msg[1]; c[1]=f; c[2]=g15E7[3]; c[3]=g15E7[4]; c[4]=r(b+0x74); c[5]=r(b+0x5C); c[6]=r(b+0x140); c[7]=r(b+0x168);
+   c[8]=r(b+0x68); c[9]=r(b+0x6C); c[10]=static_cast<uint32_t>(g15E8Now()/1000000ULL); c[11]=c[12]=c[13]=c[14]=0; c[15]=0xFE;
+   c[16]=c[17]=c[19]=0; c[18]=r(b+0x38);
+   g15E8CatLog[8*20]=ck+1;
+   if(f&1)*reinterpret_cast<volatile uint32_t *>(m+0xCEC4)=f&~1U;
+  }
   const uint32_t k=__atomic_fetch_add(&g15E7CatN,1,__ATOMIC_RELAXED); g15E7Cat[k%4]=msg[1];
   if(!g15E7HangPanic())g15E7Kick(1000,2);
  }
@@ -5021,6 +5045,7 @@ static bool g15E4Tick() {
  IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70E8",g15E8,sizeof(g15E8));
  IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70Rps",g15E6Rps,sizeof(g15E6Rps));
  IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70Cls",g15E8Cls,sizeof(g15E8Cls));
+ IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70Cat",g15E8CatLog,sizeof(g15E8CatLog));
  s[23]=static_cast<uint32_t>(g15E5PendOn); s[27]=r(0x190038); s[28]=r(0x1900E8); s[29]=r(0x130044); s[30]=r(0xA188);
  IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70E4St",s,sizeof(g15E4St));
  IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70E4Ev",g15E4Ev,sizeof(g15E4Ev));
@@ -5928,6 +5953,7 @@ static bool g15E8Complete(G15E4Ctx *e) {
 static void g15E8DropStamp(G15E4Ctx *e) {
  if(g15E8Off() || !e->cpu || !g15E7Alive(e) || !g15E8Pending(e))return;
  ++g15E8[5];
+ if(g15E8NoDrop()){++g15E8[44];return;}   // 8b: -wex-g15-guc70-nodropstamp
  if(g15E8Complete(e))g15E7Kick(0,0);
 }
 static bool g15E8IsBanned(const G15E4Ctx *e) {
@@ -6251,6 +6277,52 @@ static bool g15G70RouteSleep(KernelPatcher &patcher,mach_vm_address_t address,si
  return ok;
 }
 
+// Etapa 8b: completa as entradas novas do g15E8CatLog com o contexto (sob g15E4Lock, antes de qualquer reparo: o anel
+// pendente ainda intacto). Le o anel de head a tail atras de MI_BATCH_BUFFER_START (0x31: dw1 baixo, dw2 alto).
+static void g15E8CatResolve() {
+ const uint32_t n=g15E8CatN; uint32_t k=g15E8CatDone;
+ if(n-k>8)k=n-8;
+ for(;k!=n;++k) {
+  uint32_t *c=&g15E8CatLog[(k%8)*20];
+  G15E4Ctx *e=nullptr;
+  for(uint32_t i=0;i<g15E4TabN && !e;++i)if(g15E4Tab[i].st && g15E4Tab[i].id==c[0])e=&g15E4Tab[i];
+  ++g15E8[45]; if((c[1]>>1)&3)++g15E8[47];
+  if(!e || !e->cpu){c[15]=0xFF;continue;}
+  c[11]=e->pid;
+  g15E7Flush(e->cpu+0x1000/4,0x40);
+  c[12]=e->cpu[0x1024/4];
+  for(uint32_t o=0x1008;o<0x1200;o+=8)if((e->cpu[o/4]&0xFFF)==0x270){c[16]=e->cpu[o/4+1];if(o>=0x1010 && (e->cpu[o/4-2]&0xFFF)==0x274)c[17]=e->cpu[o/4-1];break;}
+  const uint64_t va=(static_cast<uint64_t>(c[3]&0xF)<<44)|(static_cast<uint64_t>(c[2])<<12);
+  uint32_t cls=0;
+  const uint64_t bba=(static_cast<uint64_t>(c[7]&0xFFFF)<<32)|c[6];
+  if(bba && va>=(bba&~0xFFFULL) && va<bba+0x100000)cls=2;
+  uint32_t sz=0; auto ring=g15E7Alive(e)?g15E7Ring(e,sz):nullptr;
+  if(ring) {
+   if(c[3]&0x10 && va>=(c[12]&~0xFFFU) && va<(c[12]&~0xFFFU)+sz)cls=3;
+   uint32_t p=(e->cpu[0x1014/4]&0x1FFFFC)&(sz-1); const uint32_t end=(e->cpu[0x101C/4]&0x1FFFF8)&(sz-1);
+   uint32_t rem=(end+sz-p)&(sz-1), nb=0;
+   for(uint32_t o=0;o<rem+64;o+=64)g15Clf(reinterpret_cast<volatile uint8_t *>(ring)+(((p&~63U)+o)&(sz-1)));
+   __asm__ volatile("mfence":::"memory");
+   while(rem) {
+    const uint32_t d=ring[p/4], ty=d>>29; uint32_t len=0;
+    if(ty==0){const uint32_t op=(d>>23)&0x3F;len=op<0x10?1:(d&0xFF)+2;
+     if(op==0x31 && len>=3) {
+      const uint32_t lo=ring[((p+4)&(sz-1))/4], hi=ring[((p+8)&(sz-1))/4];
+      if(!nb){c[13]=lo;c[14]=hi&0xFFFF;}
+      ++nb; const uint64_t b=(static_cast<uint64_t>(hi&0xFFFF)<<32)|(lo&~3U);
+      if(!cls && va>=(b&~0xFFFULL) && va<b+0x100000)cls=1;
+     }}
+    else if(ty==2 || ty==3)len=(d&0xFF)+2;
+    else break;
+    if(len*4>rem)break;
+    p=(p+4*len)&(sz-1); rem-=4*len;
+   }
+   c[14]|=(nb<0xFFFF?nb:0xFFFF)<<16;
+  }
+  c[15]=cls; if(cls==1 || cls==2)++g15E8[46];
+ }
+ g15E8CatDone=n;
+}
 // Agenda: G2H, timeout de stamp e vigia chamam g15E7Kick; roda sob o g15E4Lock (o envio da Apple espera). Laco: 6
 // recuperacoes completas em 60 s = panic com o estado (nao converge).
 static void g15E7Fire(thread_call_param_t,thread_call_param_t) {
@@ -6259,6 +6331,7 @@ static void g15E7Fire(thread_call_param_t,thread_call_param_t) {
  g15E7Busy=1;
  if(g15Ct70RxLock){IOLockLock(g15Ct70RxLock);IOLockUnlock(g15Ct70RxLock);}   // a leitura da interrupcao em curso termina
  if(!g15E7Dead){uint32_t d[4],rn=0;g15Ct70Recv(0x10000,d,rn);}
+ if(g15E8CatN!=g15E8CatDone)g15E8CatResolve();   // 8b: antes de qualquer reparo
  static uint32_t catDone=0;
  uint64_t now=0; absolutetime_to_nanoseconds(mach_absolute_time(),&now);
  if(g15E8WakeCheck && g15HangMmio) {   // etapa 8 v4: GuC sem READY 3 s depois do despertar -> recuperacao completa
