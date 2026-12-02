@@ -4436,6 +4436,8 @@ static uint32_t g15E8[48] {};
 // em todo contexto pendente do indice, sempre que trabalho some (contexto solto/descartado, recuperacao, resync).
 // G15Guc70V8: 0 pulos, 1 dwords anulados, 2 esperas de serializacao vistas, 3 rebaixadas, 4 envios banidos
 // pulados, 5 Force pulados, 6 descartes pulados, 7 banidos pulados na recuperacao/resync
+static uint32_t g15SiCnt[16] {};    // 0-3 grupos do RCS, 8+cs outros motores
+static uint32_t g15SiStat[12] {};   // 0-3 RCS por grupo, 4 outros motores, 5 original (SCI/cs fora), 6 rebind, 7 rebind -1, 8 so RCS
 static uint32_t g15V8C[10] {};   // v8c: 8 chutes (contexto no GuC com espera rebaixada), 9 chutes sem MODE_DONE
 static bool g15V8() {static int v=-1;if(v<0)v=checkKernelArgument("-wex-g15-guc70-noskip")?0:1;return v;}
 struct G15E4Ctx;
@@ -5108,6 +5110,7 @@ static bool g15E4Tick() {
  if(!g15E7Busy)g15E7Golden();   // etapa 7: golden contexts no ADS (RCS da imagem segura da Apple; demais de um contexto ocioso)
  IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70E7",g15E7,sizeof(g15E7));
  IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70E8",g15E8,sizeof(g15E8));IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70V8",g15V8C,sizeof(g15V8C));
+ IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70StampIdx",g15SiStat,sizeof(g15SiStat));
  IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70Rps",g15E6Rps,sizeof(g15E6Rps));
  IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70Cls",g15E8Cls,sizeof(g15E8Cls));
  IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70Cat",g15E8CatLog,sizeof(g15E8CatLog));
@@ -5165,6 +5168,43 @@ static const char *g15E3Entry(KernelPatcher &patcher,mach_vm_address_t address,s
  KernelPatcher::LookupPatch patch {&kextIntelTGL,pro,rep,12,1};
  patcher.applyLookupPatch(&patch,site,13);patcher.clearError();
  return memcmp(site,rep,12)?"PatchFailed":"Ready";
+}
+// 8b v8f (02/12): distribuicao dos indices de stamp como na producao. IGScheduler4::getNextStampIndex(cs,prio)
+// (0x1e15a, vtable+0x140) so pula para IGScheduler::getNextStampIndex(cs), que devolve o proprio cs: TODA tarefa de
+// RCS ganhava o indice 0 (e o video o 3, o BCS o 2, que na LUT normal tambem sao do RCS). Com o serializeSubmission
+// (flag 0x10 do IGScheduler4) cada envio espera o valor anterior do PROPRIO indice: apps diferentes ficavam numa fila
+// unica na GPU (o escritor parado atras do proximo = ENGINE_FAILURE, v8d2). IGGuC (0x1be78) e IGScheduler5 (0x38112):
+// RCS por grupo de prioridade (IGAccelTask::getRCSStampIndex(prio) guarda um por tarefa e prioridade), grupos
+// 0-3, 4-7, 8-19, 20-23, rodando dentro do grupo; outros motores rodam na faixa da LUT do cs (24-31, 32-35, 36-43,
+// 44-51, 52-59; 60-63 = display). Com accel+0x1190 & 0x18000 (layout SCI) fica o original (indice = cs).
+// IGScheduler4::rebind (0x1ddbe, vtable+0x1d0) devolve 0xFFFFFFFF e o IGHardwareContext::updateSchedPriority grava isso
+// no canal (anel+0x38 = -1) quando um app muda a prioridade da fila: aqui devolve o indice atual (sem trocar).
+// -wex-g15-guc70-nostampidx desliga tudo; -wex-g15-guc70-stampidxrcs so o RCS (video e BCS no original).
+static bool g15SiRcsOnly {};
+static uint32_t g15StampIdx(void *sched,uint32_t cs,uint8_t g) {
+ auto accel=*reinterpret_cast<uint8_t **>(static_cast<uint8_t *>(sched)+0x10);
+ if(!accel || (*reinterpret_cast<volatile uint32_t *>(accel+0x1190)&0x18000)){__atomic_add_fetch(&g15SiStat[5],1,__ATOMIC_RELAXED);return cs;}
+ static const uint8_t lo[7] {0,24,32,36,44,52,60}, hi[7] {23,31,35,43,51,59,63};
+ static const uint8_t glo[4] {0,4,8,20}, ghi[4] {3,7,19,23};
+ if(cs==0) {
+  if(g>3)g=3;
+  const uint32_t n=__atomic_fetch_add(&g15SiCnt[g],1,__ATOMIC_RELAXED);
+  __atomic_add_fetch(&g15SiStat[g],1,__ATOMIC_RELAXED);
+  return glo[g]+n%(ghi[g]-glo[g]+1U);
+ }
+ if(cs>=6 || g15SiRcsOnly){__atomic_add_fetch(&g15SiStat[g15SiRcsOnly?8:5],1,__ATOMIC_RELAXED);return cs;}
+ if(g15E7Lut && (g15E7Lut[lo[cs]]!=cs || g15E7Lut[hi[cs]]!=cs)){__atomic_add_fetch(&g15SiStat[5],1,__ATOMIC_RELAXED);return cs;}
+ const uint32_t n=__atomic_fetch_add(&g15SiCnt[8+cs],1,__ATOMIC_RELAXED);
+ __atomic_add_fetch(&g15SiStat[4],1,__ATOMIC_RELAXED);
+ return lo[cs]+n%(hi[cs]-lo[cs]+1U);
+}
+static uint32_t g15StampRebind(void *,void *hc,uint8_t) {
+ __atomic_add_fetch(&g15SiStat[6],1,__ATOMIC_RELAXED);
+ auto ch=hc?*reinterpret_cast<uint8_t **>(static_cast<uint8_t *>(hc)+0xB8):nullptr;
+ auto ring=ch?*reinterpret_cast<uint8_t **>(ch+0x130):nullptr;
+ const int32_t idx=ring?*reinterpret_cast<int32_t *>(ring+0x38):-1;
+ if(idx<0 || idx>63)__atomic_add_fetch(&g15SiStat[7],1,__ATOMIC_RELAXED);
+ return static_cast<uint32_t>(idx);
 }
 // Etapa 7 v6: liberacao na ordem do i915 (guc_lrc_desc_unpin: desliga e desregistra no GuC e espera o DEREGISTER_DONE
 // antes de soltar a memoria do contexto). O IGHardwareContext::free (16.0.0, 0x7c5d8) solta o anel (hc+0xb0) e o canal
@@ -5239,6 +5279,15 @@ static void g15E3Install(KernelPatcher &patcher,mach_vm_address_t address,size_t
  if(e4 && g15E4Lock && !checkKernelArgument("-wex-g15-guc70-nocanal")) {   // 7b: resetGraphicsEngine sem GDRST no modo 70
   static const uint8_t pRge[12] {0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54};   // 0x43576
   IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70E7Rge",g15E3Entry(patcher,address,size,0x43576,pRge,reinterpret_cast<const void *>(g15E7ResetEngine)));
+ }
+ if(e4 && !checkKernelArgument("-wex-g15-guc70-nostampidx")) {   // 8b v8f
+  static const uint8_t pNsi[12] {0x55,0x48,0x89,0xe5,0x48,0x8d,0x05,0x8b,0x92,0x0b,0x00,0x5d};   // 0x1e15a getNextStampIndex
+  static const uint8_t pRbd[12] {0x55,0x48,0x89,0xe5,0xb8,0xff,0xff,0xff,0xff,0x5d,0xc3,0x90};   // 0x1ddbe rebind
+  g15SiRcsOnly=checkKernelArgument("-wex-g15-guc70-stampidxrcs");
+  static char si[64]; snprintf(si,sizeof(si),"nsi %s rebind %s%s",
+   g15E3Entry(patcher,address,size,0x1e15a,pNsi,reinterpret_cast<const void *>(g15StampIdx)),
+   g15E3Entry(patcher,address,size,0x1ddbe,pRbd,reinterpret_cast<const void *>(g15StampRebind)),g15SiRcsOnly?" rcs":"");
+  IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70StampIdxPatch",si);
  }
  const bool e4ok=!e4 || (g15E4Lock && g15Ct70RxLock && g15E4InvTlb==reinterpret_cast<void (*)(void *)>(address+0x20b0a));
  const char *st[5] {
