@@ -4431,7 +4431,11 @@ static uint32_t g15E8[48] {};
 // escrita pos-sync). sig = id | classe << 16 | st << 20 | tipo << 24 (1 SDI, 2 FLUSH_DW, 3 PIPE_CONTROL) | no motor
 // << 28 (bit 0 RCS, 1 BCS); 0xFFFFFFFF = ninguem pendente escreve la; hdr 0 = sem MI_SEMAPHORE_WAIT perto do head.
 // IORegistry G15Guc70SemW (8 ultimos) e o par RCS/BCS da ultima recuperacao no panic. Chave: -wex-g15-guc70-nosemw.
-struct G15SemW {uint32_t seq,eng,ipehr,acthd,ctl,mode,head,ctx,pid,hdr,data,alo,ahi,sig,sigpid,sigval;};
+// v7b: widx = indice de stamp esperado ((adr - base dos stamps do anel, rb+0x28) >> 6; 0xFF = fora), own = indice do
+// proprio canal (ch+0x20), slot = valor atual do slot esperado ((em+0x28)[widx]), env = enviado nesse indice
+// (em+0xFC+widx*24). widx == own = espera do serializeSubmission do escalonador 4 (o anel espera o trabalho anterior do
+// mesmo indice, que e compartilhado entre contextos); widx != own = espera entre motores (waitForSemaphore).
+struct G15SemW {uint32_t seq,eng,ipehr,acthd,ctl,mode,head,ctx,pid,hdr,data,alo,ahi,sig,sigpid,sigval,widx,own,slot,env;};
 static G15SemW g15SemW[8] {}; static uint32_t g15SemWN {};
 static G15SemW g15SemWLast[2] {};
 static volatile uint32_t g15E8WakeCheck {};
@@ -4792,7 +4796,7 @@ static int g15E4State(char *out,size_t n) {
   g15Ct70Sem,r(0xC71C),r(0x2180),r(0x22180),r(0x2068),r(0x22068),r(0x130044));
 }
 __attribute__((noreturn,noinline)) static void g15E4Panic(const char *what,uint32_t v0,uint32_t v1,uint32_t v2) {
- static char msg[3300];
+ static char msg[3400];
  int k=snprintf(msg,sizeof(msg),"G15 GuC70 etapa5: %s (%08x %08x %08x) | ",what,v0,v1,v2);
  if(k>0 && static_cast<size_t>(k)<sizeof(msg))g15E4State(msg+k,sizeof(msg)-k);
  // Etapa 6 v2: reset (GDRST, RESET_CTL dos motores), VCS e o ultimo FAST_REQUEST (acao, id)
@@ -4823,8 +4827,8 @@ __attribute__((noreturn,noinline)) static void g15E4Panic(const char *what,uint3
   if(L7+80<sizeof(msg))snprintf(msg+L7,sizeof(msg)-L7," | v5 dormir %u c000 %08x regctb %u gancho %x",g15E8[40],g15E8[41],g15E8[42],g15E8[43]);
   for(int i=0;i<2;++i) {   // 8b v7: semaforo preso no RCS e no BCS na ultima recuperacao
    const auto &q=g15SemWLast[i]; const size_t L8=strnlen(msg,sizeof(msg));
-   if(L8+190<sizeof(msg))snprintf(msg+L8,sizeof(msg)-L8," | semw%u %s n %u ipehr %08x acthd %08x ctl %08x mode %08x h %x ctx %x pid %u sw %08x d %08x a %04x%08x sig %08x pid %u v %08x",
-    i,i?"bcs":"rcs",q.seq,q.ipehr,q.acthd,q.ctl,q.mode,q.head,q.ctx,q.pid,q.hdr,q.data,q.ahi,q.alo,q.sig,q.sigpid,q.sigval);
+   if(L8+230<sizeof(msg))snprintf(msg+L8,sizeof(msg)-L8," | semw%u %s n %u ipehr %08x acthd %08x ctl %08x mode %08x h %x ctx %x pid %u sw %08x d %08x a %04x%08x idx %x own %x slot %08x env %08x sig %08x pid %u v %08x",
+    i,i?"bcs":"rcs",q.seq,q.ipehr,q.acthd,q.ctl,q.mode,q.head,q.ctx,q.pid,q.hdr,q.data,q.ahi,q.alo,q.widx,q.own,q.slot,q.env,q.sig,q.sigpid,q.sigval);
   }
  }
  panic("%s",msg);
@@ -6143,6 +6147,21 @@ template<typename R> static void g15SemWSnap(int i,uint32_t b,uint32_t head,cons
    const uint32_t len=(d&0xFF)+2; if(len<4 || len*4<=back)continue;
    q.hdr=d; q.data=ring[((p+4)&(sz-1))/4]; q.alo=ring[((p+8)&(sz-1))/4]; q.ahi=ring[((p+12)&(sz-1))/4]&0xFFFF;
    adr=(q.alo|(static_cast<uint64_t>(q.ahi)<<32))&~3ULL; break;
+  }
+ }
+ q.widx=0xFF; q.own=0xFF;
+ if(e && g15E7Alive(e)) {   // v7b: qual indice de stamp a espera le e o valor dele agora
+  auto hc=reinterpret_cast<const uint8_t *>(e->hc);
+  auto rb=*reinterpret_cast<const uint8_t *const *>(hc+0xb0); auto ch=*reinterpret_cast<const uint8_t *const *>(hc+0xb8);
+  auto accel=*reinterpret_cast<const uint8_t *const *>(hc+0x50);
+  auto em=accel?*reinterpret_cast<const uint8_t *const *>(accel+0x380):nullptr;
+  if(ch)q.own=*reinterpret_cast<const uint32_t *>(ch+0x20);
+  const uint64_t base=rb?(*reinterpret_cast<const uint64_t *>(rb+0x28)&0xFFFFFFFFFFFCULL):0;
+  if(adr && base && adr>=base && adr<base+64*128 && !((adr-base)&63))q.widx=static_cast<uint32_t>((adr-base)>>6);
+  if(em && q.widx<64) {
+   auto slots=*reinterpret_cast<volatile uint32_t *volatile **>(const_cast<uint8_t *>(em)+0x28);
+   if(slots && slots[q.widx])q.slot=*slots[q.widx];
+   q.env=*reinterpret_cast<const volatile uint32_t *>(em+0xFC+static_cast<size_t>(q.widx)*24);
   }
  }
  if(adr) for(uint32_t k=0;k<g15E4TabN && q.sig==0xFFFFFFFF;++k) {   // quem escreve adr no trabalho pendente
