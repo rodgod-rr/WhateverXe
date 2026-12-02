@@ -4449,6 +4449,7 @@ static void g15SLSubmit(struct G15E4Ctx *e,uint32_t from,uint32_t to,uint32_t cl
 static void g15SLDrop(struct G15E4Ctx *e,bool stamp);
 static void g15SLSample();
 static bool g15SLOn();
+static void g15V8NoSerial();
 static void g15V8Skip(struct G15E4Ctx *e,uint32_t h,uint32_t t);
 // 8b v7 (02/12, panic de laco 10:48 sem CAT: BCS e RCS em MI_SEMAPHORE_WAIT, um esperando o sinal do outro). Na
 // recuperacao completa, antes do reset, por motor (RCS, BCS): IPEHR, ACTHD, RING_CTL, MI_MODE, o contexto no motor
@@ -4489,6 +4490,8 @@ static uint32_t g15E8CatLog[8*20+4] {};
 static volatile uint32_t g15E8CatN {}, g15E8CatDone {};
 static void g15Ct70OnEvent(const uint32_t *msg) {
  const uint32_t a=msg[0]&0xFFFF; auto &e=g15E4Ev; ++e[0];
+ if(g15SLOn() && (a==0x1002 || a==0x4600 || a==0x1008 || a==0x1009))   // v8e: resposta do GuC no mapa
+  g15SLAdd(a==0x1002?15:a==0x4600?16:a==0x1008?17:18,0xFF,a==0x1009?msg[1]:0,0,a==0x1009?msg[2]:msg[1],0,a==0x1002?msg[2]:a==0x1009?msg[3]:0);
  if(a==0x1002){++e[1];if(msg[2]==1){++e[13];__atomic_sub_fetch(&g15E5PendOn,1,__ATOMIC_RELAXED);}else ++e[14];}
  else if(a==0x4600)++e[2];
  else if(a==0x1008) {
@@ -4949,6 +4952,7 @@ static uint64_t g15E4Submit(void *,uint32_t uk,const uint32_t *desc,uint32_t cs,
  if(e->st==5) {   // novo, ou vindo de antes de uma recarga do GuC (etapa 7)
   // REGISTER_CONTEXT: flags KMD, idx, classe, mascara logica 1, wq 0, hwlrca = dw0 do descritor
   const uint32_t reg[12] {0x4502,1,e->id,gc,1,0,0,0,0,0,d0,0};
+  if(g15SLOn())g15SLAdd(13,0xFF,gc,d0,e->id,e->pid,0);   // v8e
   g15E4Send(reg,12);
   // politicas do i915 (guc_context_policy_init_v70): prioridade KMD_NORMAL 2, quantum 1 ms, preempcao 640 ms, slpc 0
   uint32_t pol[10] {0x100B,e->id,(0x2003U<<16)|1,2,(0x2001U<<16)|1,g15E6Pol(0),(0x2002U<<16)|1,g15E6Pol(1),(0x2005U<<16)|1,0};
@@ -4959,11 +4963,13 @@ static uint64_t g15E4Submit(void *,uint32_t uk,const uint32_t *desc,uint32_t cs,
  // depois, pelo leitor; o H2G e em ordem, entao um SCHED_CONTEXT logo atras ja vale). -wex-g15-guc70-e4req = REQUEST.
  if(e->st!=3) {
   const uint32_t q[3] {0x1001,e->id,1};
+  if(g15SLOn())g15SLAdd(14,0xFF,gc,tail,e->id,e->pid,static_cast<uint32_t>(g15E5PendOn));   // v8e: ligar (aux = pendentes)
   if(g15E5Req){g15E4Want(0x1002,e->id,1);g15E4Send(q,3);g15E4Wait(0x1002,e->id);g15E4Want(0,0);}
   else {__atomic_add_fetch(&g15E5PendOn,1,__ATOMIC_RELAXED);g15E4Fast(q,3);}
   e->st=3; ++s[2];
  } else {
   const uint32_t q[2] {0x1000,e->id};
+  if(g15SLOn())g15SLAdd(19,0xFF,gc,tail,e->id,e->pid,0);   // v8e: SCHED_CONTEXT
   if(g15E5Req)g15E4Send(q,2); else g15E4Fast(q,2);
   ++s[3];
  }
@@ -5107,6 +5113,7 @@ static bool g15E4Tick() {
  IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70Cat",g15E8CatLog,sizeof(g15E8CatLog));
  IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70SemW",g15SemW,sizeof(g15SemW));
  if(g15SLOn())g15SLSample();
+ g15V8NoSerial();   // v8e
  s[23]=static_cast<uint32_t>(g15E5PendOn); s[27]=r(0x190038); s[28]=r(0x1900E8); s[29]=r(0x130044); s[30]=r(0xA188);
  IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70E4St",s,sizeof(g15E4St));
  IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70E4Ev",g15E4Ev,sizeof(g15E4Ev));
@@ -5784,6 +5791,7 @@ static void g15E7Fix(G15E4Ctx *e,uint32_t h,bool scrub) {
  if(scrub)g15E7Nop(e,h,t);
 }
 static void g15E7Enable(G15E4Ctx *e) {
+ if(g15SLOn())g15SLAdd(14,0xFF,e->cls,0,e->id,e->pid,0xE7);   // v8e: ligar pela recuperacao/chute (aux = 0xE7)
  __atomic_add_fetch(&g15E5PendOn,1,__ATOMIC_RELAXED);   // o MODE_DONE ligado desconta no leitor
  g15E4Want(0x1002,e->id,1); const uint32_t q[3] {0x1001,e->id,1}; g15E4Send(q,3); g15E4Wait(0x1002,e->id); g15E4Want(0,0);
  e->st=3; ++g15E7[14];
@@ -6105,7 +6113,10 @@ static void g15V8RebaseAll(bool kick) {
 // enviado do indice no momento, aux. Tipos: 1 escrita no envio, 2 espera de serializacao no envio (valor = esperado),
 // 3 buraco (valor pulado; aux = tamanho), 4 perda no contexto solto, 5 troca de LRCA (sem ler a LRC velha), 6 conclusao pela CPU
 // (aux = slot antes), 7 rebaixamento (aux = novo), 8 chute, 9 recuperacao completa, 10 envio com o GuC parado (valor = tail),
-// 11 chegada (slot andou; aux = slot anterior), 12 contexto solto morrendo (sem anel). -wex-g15-guc70-nostamplog desliga.
+// 11 chegada (slot andou; aux = slot anterior), 12 contexto solto morrendo (sem anel). v8e (GuC; id em "ctx"):
+// 13 REGISTER (valor = dw0 do descritor), 14 MODE_SET ligar (valor = tail; aux = pendentes ou 0xE7 recuperacao),
+// 15 MODE_DONE (aux = estado), 16 DEREGISTER_DONE, 17 CONTEXT_RESET, 18 ENGINE_FAILURE (ctx = instancia, aux = motivo),
+// 19 SCHED_CONTEXT (valor = tail). -wex-g15-guc70-nostamplog desliga.
 struct G15SL {uint32_t t,k,val,id,pid,slot,sent,aux;};
 static G15SL g15SL[4096]; static uint32_t g15SLN;
 // v8d2: copia congelada do registro na 1a e na ultima recuperacao completa (a janela viva cobre so segundos de Galeria)
@@ -6187,6 +6198,17 @@ static bool g15SLOut(const G15SL *src,uint32_t n,OSSerialize *serializer) {
  auto data=OSData::withBytes(out,sizeof(G15SL)*(1+c));if(!data)return false;
  const bool ok=data->serialize(serializer);data->release();return ok;
 }
+static void g15V8NoSerial() {
+ // v8e: -wex-g15-guc70-noserial tira o bit 0x10 (serializeSubmission) das flags do IGScheduler4 (sched+0xc; IGScheduler4::
+ // initWithAccelerator passa 0x11). O i915 nao usa MI_SEMAPHORE_WAIT entre contextos com o GuC (I915_ENGINE_HAS_SEMAPHORES
+ // comentado no intel_guc_submission.c); aqui a espera do proprio indice prende o motor sem preempcao -> ENGINE_FAILURE.
+ // G15Guc70V8[9] recebe 0x5E10 quando aplicado (antes: chute sem MODE_DONE, raro).
+  static int ns=-1; if(ns<0)ns=checkKernelArgument("-wex-g15-guc70-noserial")?1:0;
+  if(ns==1 && g15E7Accel) {
+   auto sch=*reinterpret_cast<uint8_t *const *>(g15E7Accel+0x1250);
+   if(sch){auto fl=reinterpret_cast<volatile uint32_t *>(sch+0xc); if(*fl&0x10){*fl&=~0x10U; g15V8C[9]=0x5E10;} ns=2;}
+  }
+ }
 static bool g15SLSerialize(void *,void *,OSSerialize *serializer) {return g15SLOut(g15SL,__atomic_load_n(&g15SLN,__ATOMIC_RELAXED),serializer);}
 static bool g15SLSerialize1(void *,void *,OSSerialize *serializer) {return g15SLOut(g15SLF[0],g15SLFN[0],serializer);}
 static bool g15SLSerialize2(void *,void *,OSSerialize *serializer) {return g15SLOut(g15SLF[1],g15SLFN[1],serializer);}
