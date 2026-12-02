@@ -4430,12 +4430,17 @@ static uint32_t g15E8[48] {};
 // __i915_request_skip: o trabalho do culpado/banido vira NOP mas os stamps (PIPE_CONTROL, MI_FLUSH_DW, MI_STORE_DATA_IMM,
 // MI_STORE_REGISTER_MEM), MI_USER_INTERRUPT e a espera de serializacao ficam, e o contexto roda ate o fim, na ordem.
 // A espera de serializacao so e anulada se ninguem vivo vai escrever o valor (orfa). -wex-g15-guc70-noskip = como a v7.
-// G15Guc70V8: 0 pulos, 1 dwords anulados, 2 esperas de serializacao mantidas, 3 orfas anuladas, 4 envios banidos
+// v8b (02/12 11:37, v8 travou em 15 s: WindowServer no RCS esperando no indice 0 um valor de um qlmanage morto; a regra
+// "um vivo escreve >= valor" mantinha a espera, mas esse vivo estava na fila atras do WindowServer): a espera de
+// serializacao e REBAIXADA para o maior valor que um contexto vivo pendente ainda escreve abaixo dela (ou o slot atual),
+// em todo contexto pendente do indice, sempre que trabalho some (contexto solto/descartado, recuperacao, resync).
+// G15Guc70V8: 0 pulos, 1 dwords anulados, 2 esperas de serializacao vistas, 3 rebaixadas, 4 envios banidos
 // pulados, 5 Force pulados, 6 descartes pulados, 7 banidos pulados na recuperacao/resync
 static uint32_t g15V8C[8] {};
 static bool g15V8() {static int v=-1;if(v<0)v=checkKernelArgument("-wex-g15-guc70-noskip")?0:1;return v;}
 struct G15E4Ctx;
-static bool g15V8SerKeep(const struct G15E4Ctx *e,uint64_t adr,uint32_t data);
+static bool g15V8Ser(const struct G15E4Ctx *e,volatile uint32_t *ring,uint32_t p,uint32_t sz);
+static void g15V8RebaseAll();
 static void g15V8Skip(struct G15E4Ctx *e,uint32_t h,uint32_t t);
 // 8b v7 (02/12, panic de laco 10:48 sem CAT: BCS e RCS em MI_SEMAPHORE_WAIT, um esperando o sinal do outro). Na
 // recuperacao completa, antes do reset, por motor (RCS, BCS): IPEHR, ACTHD, RING_CTL, MI_MODE, o contexto no motor
@@ -4892,6 +4897,7 @@ static void g15E4Drop(G15E4Ctx *e,bool stamp=true) {
  if(stamp)g15E8DropStamp(e);   // etapa 8 (nao na troca de LRCA: a LRC velha pode estar solta): com o contexto fora do GuC (imagem salva), trabalho pendente = stamps concluidos
  if(e->hc==g15E4LastHc){g15E4LastHc=0;g15E4LastLrc=nullptr;}
  g15E4IdFree(e->id); g15E4Erase(e); --g15E4St[7]; ++g15E4St[5];
+ if(stamp)g15V8RebaseAll();   // v8b: os stamps dele nao vem mais; quem esperava por eles e rebaixado
 }
 static uint64_t g15E4Submit(void *,uint32_t uk,const uint32_t *desc,uint32_t cs,uint32_t,uint32_t,uint32_t tail) {
  static const uint32_t cls[6] {0,4,3,1,5,2};
@@ -5725,11 +5731,10 @@ static void g15E7Nop(const G15E4Ctx *e,uint32_t h,uint32_t t,bool semOnly=false,
   if(adr && na && op==0x1C && len>=4) {
    const uint64_t a=(ring[((p+8)&(sz-1))/4]|(static_cast<uint64_t>(ring[((p+12)&(sz-1))/4]&0xFFFF)<<32))&~3ULL;
    if(col){bool have=false;for(uint32_t k=0;k<*na;++k)if(adr[k]==a)have=true;if(!have && *na<8){adr[(*na)++]=a;++g15E8[24];}}
-   else if(!(g15V8() && g15V8SerKeep(e,a,ring[((p+4)&(sz-1))/4])))for(uint32_t k=0;k<*na;++k)if(adr[k]==a){for(uint32_t j=0;j<len;++j)ring[((p+4*j)&(sz-1))/4]=0;++g15E7[17];++g15E8[25];break;}
+   else if(!(g15V8() && g15V8Ser(e,ring,p,sz)))for(uint32_t k=0;k<*na;++k)if(adr[k]==a){for(uint32_t j=0;j<len;++j)ring[((p+4*j)&(sz-1))/4]=0;++g15E7[17];++g15E8[25];break;}
   }
   else if((op==0x31 && !semOnly) || op==0x1C) {
-   if(op==0x1C && len>=4 && g15V8() && g15V8SerKeep(e,(ring[((p+8)&(sz-1))/4]|(static_cast<uint64_t>(ring[((p+12)&(sz-1))/4]&0xFFFF)<<32))&~3ULL,
-      ring[((p+4)&(sz-1))/4])){p=(p+4*len)&(sz-1); rem-=4*len; continue;}
+   if(op==0x1C && len>=4 && g15V8() && g15V8Ser(e,ring,p,sz)){p=(p+4*len)&(sz-1); rem-=4*len; continue;}
    for(uint32_t k=0;k<len;++k)ring[((p+4*k)&(sz-1))/4]=0;
    if(op==0x31)++g15E7[16]; else ++g15E7[17];
   }
@@ -6004,10 +6009,35 @@ static bool g15E8Complete(G15E4Ctx *e) {
  ++g15E8[4]; g15E8[27]=adv;
  return true;
 }
-// v8: a espera MI_SEMAPHORE_WAIT (adr, data, GTE) e a de serializacao do proprio indice (slot do canal do contexto) e
-// algum contexto vivo ainda escreve >= data nesse indice (ou o slot ja passou)? Entao fica (a ordem do indice se mantem).
-static bool g15V8SerKeep(const G15E4Ctx *e,uint64_t adr,uint32_t data) {
+// v8b: maior valor de stamp que o contexto o escreve no trabalho pendente, entre cur (exclusive) e d (inclusive), ou best.
+static uint32_t g15V8Best(const G15E4Ctx *o,uint32_t cur,uint32_t sent,uint32_t d,uint32_t best) {
+ uint32_t sz=0; auto ring=g15E7Ring(o,sz); if(!ring)return best;
+ g15E7Flush(o->cpu+0x1000/4,0x40);
+ uint32_t p=(o->cpu[0x1014/4]&0x1FFFFC)&(sz-1); const uint32_t end=(o->cpu[0x101C/4]&0x1FFFF8)&(sz-1);
+ uint32_t rem=(end+sz-p)&(sz-1);
+ for(uint32_t x=0;x<rem+64;x+=64)g15Clf(reinterpret_cast<volatile uint8_t *>(ring)+(((p&~63U)+x)&(sz-1)));
+ __asm__ volatile("mfence":::"memory");
+ auto at=[&](uint32_t k){return ring[((p+4*k)&(sz-1))/4];};
+ while(rem) {
+  const uint32_t w=ring[p/4], ty=w>>29; uint32_t len=0, op=0xFF; bool wr=false; uint32_t v=0;
+  if(ty==0){op=(w>>23)&0x3F;len=op<0x10?1:(w&0xFF)+2;}
+  else if(ty==2 || ty==3)len=(w&0xFF)+2;
+  else break;
+  if(len*4>rem)break;
+  if(ty==3 && (w&0xFFFF0000U)==0x7A000000U && len>=6 && ((at(1)>>14)&3)==1){wr=true;v=at(4);}
+  else if(ty==0 && op==0x26 && len>=4 && ((w>>14)&3)==1){wr=true;v=at(3);}
+  else if(ty==0 && op==0x20 && len>=4){wr=true;v=at(3);}
+  if(wr){const uint32_t dv=v-cur; if(dv && dv<=sent-cur && dv<=d-cur && dv>best-cur)best=v;}
+  p=(p+4*len)&(sz-1); rem-=4*len;
+ }
+ return best;
+}
+// v8b: o MI_SEMAPHORE_WAIT em ring[p] e a serializacao do proprio indice do contexto e? Se for, rebaixa o valor esperado
+// para o maior valor que ainda sera escrito (por um contexto vivo pendente do indice) abaixo dele, ou o slot atual; fica.
+static bool g15V8Ser(const G15E4Ctx *e,volatile uint32_t *ring,uint32_t p,uint32_t sz) {
  if(!e || !g15E7Alive(e))return false;
+ const uint64_t adr=(ring[((p+8)&(sz-1))/4]|(static_cast<uint64_t>(ring[((p+12)&(sz-1))/4]&0xFFFF)<<32))&~3ULL;
+ const uint32_t d=ring[((p+4)&(sz-1))/4];
  const int32_t idx=g15E8Idx(e); auto hc=reinterpret_cast<const uint8_t *>(e->hc); auto accel=g15E7Accel;
  auto rb=*reinterpret_cast<const uint8_t *const *>(hc+0xb0);
  auto em=accel?*reinterpret_cast<uint8_t *const *>(accel+0x380):nullptr;
@@ -6017,15 +6047,39 @@ static bool g15V8SerKeep(const G15E4Ctx *e,uint64_t adr,uint32_t data) {
  auto slots=*reinterpret_cast<volatile uint32_t *volatile **>(em+0x28);
  volatile uint32_t *slot=slots?slots[idx]:nullptr; if(!slot)return false;
  const uint32_t cur=*slot, sent=*reinterpret_cast<volatile uint32_t *>(em+0xFC+static_cast<size_t>(idx)*24);
- bool keep=static_cast<int32_t>(cur-data)>=0;
- for(uint32_t i=0;i<g15E4TabN && !keep;++i) {
+ ++g15V8C[2];
+ if(static_cast<int32_t>(cur-d)>=0)return true;   // ja satisfeita
+ uint32_t best=cur;
+ for(uint32_t i=0;i<g15E4TabN;++i) {
   auto &o=g15E4Tab[i]; if(!o.st || !o.cpu || !g15E7Alive(&o) || g15E8Idx(&o)!=idx || !g15E8Pending(&o))continue;
-  uint32_t lo=0,hi=0; if(g15E8StampScan(&o,cur,sent,lo,hi) && static_cast<int32_t>(hi-data)>=0)keep=true;
+  best=g15V8Best(&o,cur,sent,d,best);
  }
- ++g15V8C[keep?2:3];
- return keep;
+ // d (o valor do antecessor) ainda vem de um vivo: a espera esta certa; senao, o maior que vem abaixo dele
+ if(best!=d){ring[((p+4)&(sz-1))/4]=best; g15Clf(ring+((p+4)&(sz-1))/4); __asm__ volatile("mfence":::"memory"); ++g15V8C[3];}
+ return true;
 }
-// v8: anula o anel de h ate t menos stamps/interrupcoes/PIPE_CONTROL e a espera de serializacao mantida (g15V8SerKeep).
+// v8b: rebaixa as esperas de serializacao de todo contexto vivo com trabalho pendente (depois que trabalho sumiu).
+static void g15V8RebaseAll() {
+ if(!g15V8())return;
+ for(uint32_t i=0;i<g15E4TabN;++i) {
+  auto &o=g15E4Tab[i]; if(!o.st || !o.cpu || !g15E7Alive(&o) || !g15E8Pending(&o))continue;
+  uint32_t sz=0; auto ring=g15E7Ring(&o,sz); if(!ring)continue;
+  uint32_t p=(o.cpu[0x1014/4]&0x1FFFFC)&(sz-1); const uint32_t end=(o.cpu[0x101C/4]&0x1FFFF8)&(sz-1);
+  uint32_t rem=(end+sz-p)&(sz-1);
+  for(uint32_t x=0;x<rem+64;x+=64)g15Clf(reinterpret_cast<volatile uint8_t *>(ring)+(((p&~63U)+x)&(sz-1)));
+  __asm__ volatile("mfence":::"memory");
+  while(rem) {
+   const uint32_t w=ring[p/4], ty=w>>29; uint32_t len=0, op=0xFF;
+   if(ty==0){op=(w>>23)&0x3F;len=op<0x10?1:(w&0xFF)+2;}
+   else if(ty==2 || ty==3)len=(w&0xFF)+2;
+   else break;
+   if(len*4>rem)break;
+   if(op==0x1C && len>=4)g15V8Ser(&o,ring,p,sz);
+   p=(p+4*len)&(sz-1); rem-=4*len;
+  }
+ }
+}
+// v8: anula o anel de h ate t menos stamps/interrupcoes/PIPE_CONTROL e a espera de serializacao (rebaixada, g15V8Ser).
 static void g15V8Skip(G15E4Ctx *e,uint32_t h,uint32_t t) {
  uint32_t sz=0; auto ring=g15E7Ring(e,sz); if(!ring)return;
  uint32_t p=(h&0x1FFFFC)&(sz-1); const uint32_t end=(t&0x1FFFF8)&(sz-1);
@@ -6040,8 +6094,7 @@ static void g15V8Skip(G15E4Ctx *e,uint32_t h,uint32_t t) {
   else {++g15E7[18];break;}
   if(len*4>rem){++g15E7[18];break;}
   if(ty==0)keep=op==0x00 || op==0x02 || op==0x20 || op==0x24 || op==0x26 ||
-   (op==0x1C && len>=4 && g15V8SerKeep(e,(ring[((p+8)&(sz-1))/4]|(static_cast<uint64_t>(ring[((p+12)&(sz-1))/4]&0xFFFF)<<32))&~3ULL,
-    ring[((p+4)&(sz-1))/4]));
+   (op==0x1C && len>=4 && g15V8Ser(e,ring,p,sz));
   else if(ty==3)keep=(d&0xFFFF0000U)==0x7A000000U;   // PIPE_CONTROL (post-sync = stamp; os flushes nao fazem mal)
   if(!keep){for(uint32_t k=0;k<len;++k)ring[((p+4*k)&(sz-1))/4]=0; g15V8C[1]+=len;}
   p=(p+4*len)&(sz-1); rem-=4*len;
@@ -6375,6 +6428,7 @@ static bool g15E7Full() {
    }
   }
   (void)engCls;
+  g15V8RebaseAll();   // v8b
   for(uint32_t i=0;i<g15E4TabN;++i) {
    auto &e=g15E4Tab[i]; if(!e.st)continue;
    e.st=5; if(!e.cpu)continue;
