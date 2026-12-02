@@ -4453,6 +4453,17 @@ static void g15SLSample();
 static bool g15SLOn();
 static void g15V8NoSerial();
 static void g15V8Skip(struct G15E4Ctx *e,uint32_t h,uint32_t t);
+// 8b v8h: fila no host (declaracoes; corpo depois do g15V8Skip)
+static uint32_t g15V8HSt[8] {};   // 0 retidos, 1 trechos apensados, 2 soltos pela bomba, 3 soltar-todos, 4 esperas rebaixadas, 5 retidos agora, 6 max, 7 tabela cheia
+static bool g15V8hOn();
+static bool g15V8hHeld(const struct G15E4Ctx *e);
+static uint32_t g15V8hEnd(const struct G15E4Ctx *e);
+static bool g15V8hTry(struct G15E4Ctx *e,uint32_t from,uint32_t tail);
+static void g15V8hPump();
+static void g15V8hReleaseAll();
+static void g15E4Run(struct G15E4Ctx *e,uint32_t tail);
+static thread_call_t g15V8hCall {};
+static void g15V8hFire(thread_call_param_t,thread_call_param_t);
 // 8b v7 (02/12, panic de laco 10:48 sem CAT: BCS e RCS em MI_SEMAPHORE_WAIT, um esperando o sinal do outro). Na
 // recuperacao completa, antes do reset, por motor (RCS, BCS): IPEHR, ACTHD, RING_CTL, MI_MODE, o contexto no motor
 // (RING_START = +0x1024 da imagem), o MI_SEMAPHORE_WAIT no head do anel dele (dados, endereco, operacao) e quem escreve
@@ -4901,6 +4912,7 @@ static void g15E8DropStamp(G15E4Ctx *e);
 static bool g15E8IsBanned(const G15E4Ctx *e);
 static void g15E8BanSubmit(G15E4Ctx *e,uint32_t tail);
 static void g15E4Drop(G15E4Ctx *e,bool stamp=true) {
+ g15V8hReleaseAll();   // v8h: trechos retidos voltam a LRC antes (as perdas e o rebaixamento os enxergam)
  const uint32_t id=e->id;
  if(e->st!=5 && !g15E7Dead) {   // etapa 7: st 5 = nao registrado no GuC atual (depois da recarga)
   if(e->st==3){g15E4Want(0x1002,id,0);const uint32_t q[3] {0x1001,id,0};g15E4Send(q,3);g15E4Wait(0x1002,id);}
@@ -4941,9 +4953,17 @@ static uint64_t g15E4Submit(void *,uint32_t uk,const uint32_t *desc,uint32_t cs,
   const int p=reinterpret_cast<int (*)()>(g15E4SelfPid)();
   if(p>0){e->pid=static_cast<uint32_t>(p);if(s[15] && e->pid==s[15])g15E8WsTask=*reinterpret_cast<void *const *>(hc+0x58);}
  }
+ if(g15V8HSt[5] && g15V8hHeld(e) && (g15E7Dead || (g15E8BanN && g15E8IsBanned(e))))g15V8hReleaseAll();   // v8h
  g15Clf(lrc+0x101C/4); __asm__ volatile("mfence":::"memory"); const uint32_t v8old=lrc[0x101C/4];   // v8: so o trecho novo
+ const uint32_t v8from=g15V8hEnd(e);   // v8h: retido -> o trecho novo comeca no tail retido
+ if(g15SLOn())g15SLSubmit(e,v8from,tail,gc);   // v8d
+ // v8h: espera de serializacao ainda nao satisfeita (ou contexto ja retido) -> o trecho fica no host: o tail nao vai a LRC
+ // nem ao GuC ate o slot chegar (g15V8hPump). Fora: tarefa banida e GuC parado seguem o caminho antigo.
+ if(g15V8hOn() && !g15E7Dead && !(g15E8BanN && g15E8IsBanned(e))) {
+  g15V8hPump();
+  if(g15V8hTry(e,v8from,tail)){IOLockUnlock(g15E4Lock);return 1;}
+ }
  lrc[0x101C/4]=tail; g15Clf(lrc+0x101C/4); __asm__ volatile("mfence":::"memory");
- if(g15SLOn())g15SLSubmit(e,v8old,tail,gc);   // v8d
  // Etapa 8: tarefa banida -> o trabalho e descartado aqui (head = tail) e o stamp concluido; nada vai ao GuC
  if(g15E8BanN && g15E8IsBanned(e)) {
   if(g15V8()){g15V8Skip(e,v8old,tail);++g15V8C[4];}   // v8: vai ao GuC como NOP + stamps
@@ -4951,6 +4971,13 @@ static uint64_t g15E4Submit(void *,uint32_t uk,const uint32_t *desc,uint32_t cs,
  }
  // Etapa 7: com o GuC parado (ENGINE_FAILURE) o tail fica so na LRC; a recuperacao reenvia todo contexto com trabalho.
  if(g15E7Dead){++g15E7[25];if(g15SLOn())g15SLAdd(10,0xFF,gc,tail,e->id,e->pid,0);IOLockUnlock(g15E4Lock);return 1;}
+ g15E4Run(e,tail);
+ IOLockUnlock(g15E4Lock);
+ return 1;
+}
+// registra (st 5) e liga/escalona o contexto no GuC 70 (sob g15E4Lock; o tail ja esta na LRC)
+static void g15E4Run(G15E4Ctx *e,uint32_t tail) {
+ auto &s=g15E4St; const uint32_t gc=e->cls, d0=e->d0;
  if(e->st==5) {   // novo, ou vindo de antes de uma recarga do GuC (etapa 7)
   // REGISTER_CONTEXT: flags KMD, idx, classe, mascara logica 1, wq 0, hwlrca = dw0 do descritor
   const uint32_t reg[12] {0x4502,1,e->id,gc,1,0,0,0,0,0,d0,0};
@@ -4975,8 +5002,6 @@ static uint64_t g15E4Submit(void *,uint32_t uk,const uint32_t *desc,uint32_t cs,
   if(g15E5Req)g15E4Send(q,2); else g15E4Fast(q,2);
   ++s[3];
  }
- IOLockUnlock(g15E4Lock);
- return 1;
 }
 // IGScheduler4::cleanupSharedPrivateData(this, hc): original = invalidateTLB(guc) + DetachContextDescFromGucContext (33).
 static void g15E4Free(void *sched,const uint8_t *hc) {
@@ -5002,7 +5027,7 @@ static void g15E5Irq(void *,void *,int) {
 static bool g15E5Idle() {
  auto &s=g15E4St;
  if(!g15E4Lock || !IOLockTryLock(g15E4Lock)){++s[25];return false;}
- bool idle=true;
+ bool idle=!g15V8HSt[5];   // v8h: trecho retido = ocupado
  for(uint32_t i=0,n=0;i<g15E4TabN && n<s[7] && idle;++i) {
   auto &e=g15E4Tab[i]; if(!e.st)continue; ++n;
   if(e.st!=3 || !e.cpu)continue;
@@ -5111,6 +5136,7 @@ static bool g15E4Tick() {
  IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70E7",g15E7,sizeof(g15E7));
  IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70E8",g15E8,sizeof(g15E8));IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70V8",g15V8C,sizeof(g15V8C));
  IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70StampIdx",g15SiStat,sizeof(g15SiStat));
+ IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70V8h",g15V8HSt,sizeof(g15V8HSt));
  IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70Rps",g15E6Rps,sizeof(g15E6Rps));
  IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70Cls",g15E8Cls,sizeof(g15E8Cls));
  IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70Cat",g15E8CatLog,sizeof(g15E8CatLog));
@@ -5273,6 +5299,7 @@ static void g15E3Install(KernelPatcher &patcher,mach_vm_address_t address,size_t
    g15E7BeginReset=g15E7EndReset=nullptr;
  }
  if(e4 && !g15E7Call)g15E7Call=thread_call_allocate(g15E7Fire,nullptr);
+ if(e4 && !g15V8hCall)g15V8hCall=thread_call_allocate(g15V8hFire,nullptr);   // v8h
  if(e4 && !checkKernelArgument("-wex-g15-guc70-nosleephook"))g15E8[43]=g15G70RouteSleep(patcher,address,size)?1:0x80;   // etapa 8 v5
  if(e4 && g15E4Lock && !checkKernelArgument("-wex-g15-guc70-nopre"))
   IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70E7Pre",g15E7PatchFree(patcher,address,size));
@@ -5294,7 +5321,7 @@ static void g15E3Install(KernelPatcher &patcher,mach_vm_address_t address,size_t
  // serializeSubmission do IGScheduler4 isso e uma fila unica que o GuC 70 reordena (espera presa). O Info.plist do TGL
  // tem SingleChannelIndex=0 e o IGGuC de producao roda assim (64 stamps, LUT normal). Aqui o "orq $0x8000" vira
  // "orq $0": fica o 0 do Info.plist. -wex-g15-guc70-sci mantem o original.
- if(e4 && !checkKernelArgument("-wex-g15-guc70-sci") && !checkKernelArgument("-wex-g15-guc70-nostampidx")) {
+ if(e4 && checkKernelArgument("-wex-g15-guc70-sci0") && !checkKernelArgument("-wex-g15-guc70-nostampidx")) {   // v8h: so com -sci0 (v8g travava o login)
   static const uint8_t f[21] {0x48,0xc7,0xc0,0xff,0x7f,0xfe,0xff,0x49,0x23,0x84,0x24,0x90,0x11,0x00,0x00,0x48,0x0d,0x00,0x80,0x00,0x00};
   static const uint8_t r[21] {0x48,0xc7,0xc0,0xff,0x7f,0xfe,0xff,0x49,0x23,0x84,0x24,0x90,0x11,0x00,0x00,0x48,0x0d,0x00,0x00,0x00,0x00};
   const char *res="Size";
@@ -5926,7 +5953,7 @@ static void g15E7KickRun(uint32_t kc) {
 // Alguma LRC da classe GuC com trabalho pendente? (sem a trava: devolve true)
 static bool g15E7ClassPending(uint32_t gc) {
  if(!g15E4Lock || !IOLockTryLock(g15E4Lock))return true;
- bool pend=false;
+ bool pend=g15V8HSt[5]!=0;   // v8h: retido conta como pendente (nada de stamp orfao)
  for(uint32_t i=0;i<g15E4TabN && !pend;++i) {
   auto &e=g15E4Tab[i]; if(!e.st || !e.cpu || e.cls!=gc || !g15E7Alive(&e))continue;   // v5: morrendo nao conta
   g15E7Flush(e.cpu+0x1000/4,0x40);
@@ -5939,7 +5966,7 @@ static bool g15E7ClassPending(uint32_t gc) {
 // em canal+0x20 (o mesmo que o eventTimeout da Apple compara). Sem a trava: true.
 static bool g15E7IdxPending(uint32_t idx) {
  if(!g15E4Lock || !IOLockTryLock(g15E4Lock))return true;
- bool pend=false;
+ bool pend=g15V8HSt[5]!=0;   // v8h
  for(uint32_t i=0;i<g15E4TabN && !pend;++i) {
   auto &e=g15E4Tab[i]; if(!e.st || !e.cpu || !g15E7Alive(&e))continue;
   auto ch=*reinterpret_cast<uint8_t *const *>(reinterpret_cast<const uint8_t *>(e.hc)+0xb8);
@@ -5975,7 +6002,7 @@ static bool g15E7StampDone(void *em,uint32_t idx) {
 // (o motor e do GuC): desliga o contexto no GuC, imagem limpa, anula batches e semaforos do anel (sobram os stamps, como o
 // CS5::processGPUReset deixa so o stamp do culpado), religa e devolve true.
 static G15E4Ctx *g15E7Owner(uint32_t idx,bool &pend) {   // sob g15E4Lock
- pend=false;
+ pend=false; g15V8hReleaseAll();   // v8h: o restart da Apple ve o anel inteiro
  for(uint32_t i=0;i<g15E4TabN;++i) {
   auto &e=g15E4Tab[i]; if(!e.st || !e.cpu || !g15E7Alive(&e))continue;
   auto ch=*reinterpret_cast<uint8_t *const *>(reinterpret_cast<const uint8_t *>(e.hc)+0xb8);
@@ -6018,6 +6045,7 @@ static int32_t g15E8Idx(const G15E4Ctx *e) {   // indice do stamp do canal do co
  const uint32_t i=*reinterpret_cast<const uint32_t *>(ch+0x20); return i<64?static_cast<int32_t>(i):-1;
 }
 static bool g15E8Pending(const G15E4Ctx *e) {
+ if(g15V8hHeld(e))return true;   // v8h
  g15E7Flush(e->cpu+0x1000/4,0x40); return (e->cpu[0x1014/4]&0x1FFFFC)!=(e->cpu[0x101C/4]&0x1FFFF8);
 }
 static void *g15E8TaskOf(const G15E4Ctx *e) {
@@ -6099,7 +6127,7 @@ static bool g15E8Complete(G15E4Ctx *e) {
 static uint32_t g15V8Best(const G15E4Ctx *o,uint32_t cur,uint32_t sent,uint32_t d,uint32_t best) {
  uint32_t sz=0; auto ring=g15E7Ring(o,sz); if(!ring)return best;
  g15E7Flush(o->cpu+0x1000/4,0x40);
- uint32_t p=(o->cpu[0x1014/4]&0x1FFFFC)&(sz-1); const uint32_t end=(o->cpu[0x101C/4]&0x1FFFF8)&(sz-1);
+ uint32_t p=(o->cpu[0x1014/4]&0x1FFFFC)&(sz-1); const uint32_t end=(g15V8hEnd(o)&0x1FFFF8)&(sz-1);   // v8h: com o retido
  uint32_t rem=(end+sz-p)&(sz-1);
  for(uint32_t x=0;x<rem+64;x+=64)g15Clf(reinterpret_cast<volatile uint8_t *>(ring)+(((p&~63U)+x)&(sz-1)));
  __asm__ volatile("mfence":::"memory");
@@ -6302,6 +6330,111 @@ static void g15V8Skip(G15E4Ctx *e,uint32_t h,uint32_t t) {
 }
 // Desregistro (free/PreFree) com trabalho pendente: conclui os stamps do proprio contexto (o equivalente a sinalizar as
 // fences do processo morto). Sob g15E4Lock, depois do DEREGISTER.
+// 8b v8h (02/12): fila no host por indice, como o i915 com o GuC (a dependencia e resolvida antes do envio; o GuC so recebe
+// contexto pronto). A serializacao da Apple (IGScheduler4, SingleChannelIndex=1 forcado no modo 4) poe no inicio de cada
+// envio um MI_SEMAPHORE_WAIT no slot do proprio indice esperando o valor do antecessor; o GuC 70 escolhe a ordem e o
+// seguinte pegava o motor parado nessa espera (ENGINE_FAILURE, v8d2). Aqui: se a espera do trecho novo ainda nao esta
+// satisfeita, o trecho fica retido (o tail nao vai a LRC); trechos seguintes do mesmo contexto se acumulam atras. A bomba
+// (a cada envio e a cada 1 ms enquanto houver retido) solta trecho a trecho quando o slot chega: a espera ja satisfeita
+// nao prende o motor. Espera retida ha mais de 100 ms passa pelo g15V8Ser (valor de contexto morto -> rebaixa). Recuperacao,
+// restart, troca de LRCA/solta e recarga soltam tudo antes (o caminho antigo enxerga o anel inteiro). -wex-g15-guc70-nohold.
+struct G15V8H {G15E4Ctx *e; uint32_t tail, n; uint64_t t0, tser; uint32_t seg[60];};
+static G15V8H g15V8H[64]; static uint32_t g15V8HN;
+static bool g15V8hOn() {static int v=-1;if(v<0)v=checkKernelArgument("-wex-g15-guc70-nohold")?0:1;return v;}
+static G15V8H *g15V8hFind(const G15E4Ctx *e) {for(uint32_t i=0;i<g15V8HN;++i)if(g15V8H[i].e==e)return &g15V8H[i];return nullptr;}
+static bool g15V8hHeld(const G15E4Ctx *e) {return g15V8HN && g15V8hFind(e);}
+static uint32_t g15V8hEnd(const G15E4Ctx *e) {auto h=g15V8HN?g15V8hFind(e):nullptr;return h?h->tail:e->cpu[0x101C/4];}
+static uint64_t g15V8hNow() {uint64_t n=0;absolutetime_to_nanoseconds(mach_absolute_time(),&n);return n;}
+// 1a espera de serializacao do proprio indice em [from,to): offset no anel (p) e valor; false = nenhuma
+static bool g15V8hWait(const G15E4Ctx *e,uint32_t from,uint32_t to,volatile uint32_t *&ring,uint32_t &sz,uint32_t &p,uint32_t &d) {
+ ring=g15E7Ring(e,sz); const uint64_t base=g15SLBase(e); const int32_t idx=g15E8Idx(e);
+ if(!ring || !base || idx<0)return false;
+ p=(from&0x1FFFFC)&(sz-1); const uint32_t end=(to&0x1FFFF8)&(sz-1);
+ uint32_t rem=(end+sz-p)&(sz-1); if(rem>256)rem=256;   // a espera vem no comeco do trecho (LRI 0x2244, espera, LRI)
+ for(uint32_t x=0;x<rem+64;x+=64)g15Clf(reinterpret_cast<volatile uint8_t *>(ring)+(((p&~63U)+x)&(sz-1)));
+ __asm__ volatile("mfence":::"memory");
+ const uint64_t want=base+static_cast<uint64_t>(idx)*64;
+ while(rem) {
+  const uint32_t w=ring[p/4], ty=w>>29; uint32_t len=0, op=0xFF;
+  if(ty==0){op=(w>>23)&0x3F;len=op<0x10?1:(w&0xFF)+2;}
+  else if(ty==2 || ty==3)len=(w&0xFF)+2;
+  else return false;
+  if(len*4>rem)return false;
+  if(op==0x1C && len>=4) {
+   const uint64_t a=(ring[((p+8)&(sz-1))/4]|(static_cast<uint64_t>(ring[((p+12)&(sz-1))/4]&0xFFFF)<<32))&~3ULL;
+   if(a==want){d=ring[((p+4)&(sz-1))/4];return true;}
+  }
+  if(ty==3 || (ty==0 && op==0x31))return false;   // chegou a 3D/batch sem espera: nao e trecho serializado
+  p=(p+4*len)&(sz-1); rem-=4*len;
+ }
+ return false;
+}
+static bool g15V8hReady(const G15E4Ctx *e,uint32_t d) {
+ auto accel=g15E7Accel; auto em=accel?*reinterpret_cast<uint8_t *const *>(accel+0x380):nullptr; const int32_t idx=g15E8Idx(e);
+ if(!em || idx<0)return true;
+ auto slots=*reinterpret_cast<volatile uint32_t *volatile **>(em+0x28); volatile uint32_t *slot=slots?slots[idx]:nullptr;
+ return !slot || static_cast<int32_t>(*slot-d)>=0;
+}
+static void g15V8hArm() {
+ if(!g15V8hCall)return; uint64_t dl=0; clock_interval_to_deadline(1,kMillisecondScale,&dl); thread_call_enter_delayed(g15V8hCall,dl);
+}
+static void g15V8hDel(G15V8H *h) {*h=g15V8H[--g15V8HN]; g15V8HSt[5]=g15V8HN;}
+// trecho novo [from,tail) de e: retem? (sob g15E4Lock)
+static bool g15V8hTry(G15E4Ctx *e,uint32_t from,uint32_t tail) {
+ if(auto h=g15V8HN?g15V8hFind(e):nullptr) {
+  if(h->n<60){h->seg[h->n++]=from; h->tail=tail; ++g15V8HSt[1]; return true;}
+  g15V8hDel(h); ++g15V8HSt[7]; return false;   // cheio: tudo vai direto agora (como antes da v8h)
+ }
+ volatile uint32_t *ring; uint32_t sz=0,p=0,d=0;
+ if(!g15V8hWait(e,from,tail,ring,sz,p,d) || g15V8hReady(e,d))return false;
+ if(g15V8HN>=64){++g15V8HSt[7];return false;}
+ auto &h=g15V8H[g15V8HN++]; h.e=e; h.tail=tail; h.n=1; h.seg[0]=from; h.t0=h.tser=g15V8hNow();
+ ++g15V8HSt[0]; g15V8HSt[5]=g15V8HN; if(g15V8HN>g15V8HSt[6])g15V8HSt[6]=g15V8HN;
+ if(g15SLOn())g15SLAdd(20,static_cast<uint32_t>(g15E8Idx(e)),e->cls,d,e->id,e->pid,tail);
+ g15V8hArm();
+ return true;
+}
+static void g15V8hGo(G15E4Ctx *e,uint32_t t,uint64_t held) {
+ auto lrc=e->cpu; lrc[0x101C/4]=t; g15Clf(lrc+0x101C/4); __asm__ volatile("mfence":::"memory");
+ if(g15SLOn())g15SLAdd(21,0xFF,e->cls,t,e->id,e->pid,static_cast<uint32_t>(held/1000000ULL));
+ if(!g15E7Dead && g15E7Alive(e))g15E4Run(e,t);
+}
+static void g15V8hReleaseAll() {   // sob g15E4Lock
+ if(!g15V8HN)return;
+ const uint64_t now=g15V8hNow();
+ while(g15V8HN){auto &h=g15V8H[g15V8HN-1]; ++g15V8HSt[3]; g15V8hGo(h.e,h.tail,now-h.t0); g15V8hDel(&h);}
+}
+static void g15V8hPump() {   // sob g15E4Lock
+ if(!g15V8HN || g15E7Busy)return;
+ const uint64_t now=g15V8hNow();
+ for(uint32_t i=0;i<g15V8HN;) {
+  auto &h=g15V8H[i]; G15E4Ctx *e=h.e;
+  if(!e->cpu || !g15E7Alive(e) || g15E7Dead){g15V8hGo(e,h.tail,now-h.t0);g15V8hDel(&h);continue;}
+  uint32_t k=0;
+  while(k<h.n) {
+   const uint32_t to=k+1<h.n?h.seg[k+1]:h.tail;
+   volatile uint32_t *ring; uint32_t sz=0,p=0,d=0;
+   if(g15V8hWait(e,h.seg[k],to,ring,sz,p,d) && !g15V8hReady(e,d)) {
+    if(k==0 && now-h.t0>100000000ULL && now-h.tser>100000000ULL) {   // espera velha: o valor ainda vem de alguem vivo?
+     h.tser=now; const uint32_t r0=g15V8C[3]; g15V8Ser(e,ring,p,sz); if(g15V8C[3]!=r0)++g15V8HSt[4];
+     if(g15V8hWait(e,h.seg[k],to,ring,sz,p,d) && !g15V8hReady(e,d))break;
+    } else break;
+   }
+   ++k;
+  }
+  if(!k){++i;continue;}
+  ++g15V8HSt[2];
+  if(k>=h.n){g15V8hGo(e,h.tail,now-h.t0);g15V8hDel(&h);continue;}
+  g15V8hGo(e,h.seg[k],now-h.t0);
+  for(uint32_t j=k;j<h.n;++j)h.seg[j-k]=h.seg[j];
+  h.n-=k; h.t0=h.tser=now; ++i;
+ }
+}
+static void g15V8hFire(thread_call_param_t,thread_call_param_t) {
+ if(!g15E4Lock)return;
+ IOLockLock(g15E4Lock); g15V8hPump(); const uint32_t n=g15V8HN; IOLockUnlock(g15E4Lock);
+ if(n)g15V8hArm();
+}
 static void g15E8DropStamp(G15E4Ctx *e) {
  if(g15E8Off() || !e->cpu || !g15E7Alive(e) || !g15E8Pending(e))return;
  ++g15E8[5];
@@ -6372,7 +6505,7 @@ static bool g15E7ResetEngine(void *,void *hcv) {
   const bool again=reinterpret_cast<uint64_t>(hcv)==lastHc && now-lastT<3000000000ULL;
   lastHc=reinterpret_cast<uint64_t>(hcv); lastT=now;
   if(again) {
-   IOLockLock(g15E4Lock);
+   IOLockLock(g15E4Lock); g15V8hReleaseAll();
    auto e=g15E4Find(reinterpret_cast<uint64_t>(hcv)); if(e && g15E7Alive(e))g15E7Force(e);
    IOLockUnlock(g15E4Lock);
    if(g15E8Off())g15E7ForceStamp(static_cast<const uint8_t *>(hcv));   // o restart segura o hc vivo
@@ -6380,7 +6513,7 @@ static bool g15E7ResetEngine(void *,void *hcv) {
    return true;
   }
  }
- IOLockLock(g15E4Lock);
+ IOLockLock(g15E4Lock); g15V8hReleaseAll();   // v8h
  if(auto e=g15E4Find(reinterpret_cast<uint64_t>(hcv)); e && e->cpu && g15E7Alive(e) && !g15E7Dead) {
   if(e->st==3) {
    g15E4Want(0x1002,e->id,0); const uint32_t q[3] {0x1001,e->id,0}; g15E4Send(q,3); g15E4Wait(0x1002,e->id); g15E4Want(0,0);
@@ -6677,7 +6810,7 @@ static void g15E8Resync() {
 }
 static bool g15E8ReloadBegin(uint32_t k) {
  if(k<=1 || !g15E4Lock || checkKernelArgument("-wex-g15-guc70-noresync"))return false;
- IOLockLock(g15E4Lock);
+ IOLockLock(g15E4Lock); g15V8hReleaseAll();
  g15Ct70PendFence=0x10000; g15Ct70RespFence=0x10000; g15E4Want(0,0); g15E5PendOn=0; g15E7Dead=0;
  return true;
 }
@@ -6763,6 +6896,7 @@ static void g15E8CatResolve() {
 static void g15E7Fire(thread_call_param_t,thread_call_param_t) {
  if(!g15E4Lock)return;
  IOLockLock(g15E4Lock);
+ g15V8hReleaseAll();   // v8h: a recuperacao trabalha com o anel inteiro
  g15E7Busy=1;
  if(g15Ct70RxLock){IOLockLock(g15Ct70RxLock);IOLockUnlock(g15Ct70RxLock);}   // a leitura da interrupcao em curso termina
  if(!g15E7Dead){uint32_t d[4],rn=0;g15Ct70Recv(0x10000,d,rn);}
