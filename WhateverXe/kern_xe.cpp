@@ -4461,6 +4461,8 @@ static uint32_t g15V8hEnd(const struct G15E4Ctx *e);
 static bool g15V8hTry(struct G15E4Ctx *e,uint32_t from,uint32_t tail);
 static void g15V8hPump();
 static void g15V8hReleaseAll();
+static void g15V8hDropOne(struct G15E4Ctx *e,bool lrcOk);
+static bool g15V8hSerNow;
 static void g15E4Run(struct G15E4Ctx *e,uint32_t tail);
 static thread_call_t g15V8hCall {};
 static void g15V8hFire(thread_call_param_t,thread_call_param_t);
@@ -4912,7 +4914,7 @@ static void g15E8DropStamp(G15E4Ctx *e);
 static bool g15E8IsBanned(const G15E4Ctx *e);
 static void g15E8BanSubmit(G15E4Ctx *e,uint32_t tail);
 static void g15E4Drop(G15E4Ctx *e,bool stamp=true) {
- g15V8hReleaseAll();   // v8h: trechos retidos voltam a LRC antes (as perdas e o rebaixamento os enxergam)
+ g15V8hDropOne(e,stamp);   // v8h: so o retido DESTE contexto volta a LRC (sem ligar); os outros seguem retidos
  const uint32_t id=e->id;
  if(e->st!=5 && !g15E7Dead) {   // etapa 7: st 5 = nao registrado no GuC atual (depois da recarga)
   if(e->st==3){g15E4Want(0x1002,id,0);const uint32_t q[3] {0x1001,id,0};g15E4Send(q,3);g15E4Wait(0x1002,id);}
@@ -4924,6 +4926,7 @@ static void g15E4Drop(G15E4Ctx *e,bool stamp=true) {
  if(e->hc==g15E4LastHc){g15E4LastHc=0;g15E4LastLrc=nullptr;}
  g15E4IdFree(e->id); g15E4Erase(e); --g15E4St[7]; ++g15E4St[5];
  if(stamp)g15V8RebaseAll(true);   // v8b (v8c: com chute): os stamps dele nao vem mais; quem esperava por eles e rebaixado
+ if(stamp && g15V8HSt[5]){g15V8hSerNow=true; g15V8hPump();}   // v8h: e os retidos tambem
 }
 static uint64_t g15E4Submit(void *,uint32_t uk,const uint32_t *desc,uint32_t cs,uint32_t,uint32_t,uint32_t tail) {
  static const uint32_t cls[6] {0,4,3,1,5,2};
@@ -6338,10 +6341,10 @@ static void g15V8Skip(G15E4Ctx *e,uint32_t h,uint32_t t) {
 // (a cada envio e a cada 1 ms enquanto houver retido) solta trecho a trecho quando o slot chega: a espera ja satisfeita
 // nao prende o motor. Espera retida ha mais de 100 ms passa pelo g15V8Ser (valor de contexto morto -> rebaixa). Recuperacao,
 // restart, troca de LRCA/solta e recarga soltam tudo antes (o caminho antigo enxerga o anel inteiro). -wex-g15-guc70-nohold.
-struct G15V8H {G15E4Ctx *e; uint32_t tail, n; uint64_t t0, tser; uint32_t seg[60];};
-static G15V8H g15V8H[64]; static uint32_t g15V8HN;
+struct G15V8H {uint64_t hc; uint32_t tail, n; uint64_t t0, tser; uint32_t seg[60];};   // hc: a tabela G15E4Ctx desloca no erase
+static G15V8H g15V8H[64]; static uint32_t g15V8HN;   // g15V8hSerNow: um contexto saiu (valores podem ter se perdido)
 static bool g15V8hOn() {static int v=-1;if(v<0)v=checkKernelArgument("-wex-g15-guc70-nohold")?0:1;return v;}
-static G15V8H *g15V8hFind(const G15E4Ctx *e) {for(uint32_t i=0;i<g15V8HN;++i)if(g15V8H[i].e==e)return &g15V8H[i];return nullptr;}
+static G15V8H *g15V8hFind(const G15E4Ctx *e) {for(uint32_t i=0;i<g15V8HN;++i)if(g15V8H[i].hc==e->hc)return &g15V8H[i];return nullptr;}
 static bool g15V8hHeld(const G15E4Ctx *e) {return g15V8HN && g15V8hFind(e);}
 static uint32_t g15V8hEnd(const G15E4Ctx *e) {auto h=g15V8HN?g15V8hFind(e):nullptr;return h?h->tail:e->cpu[0x101C/4];}
 static uint64_t g15V8hNow() {uint64_t n=0;absolutetime_to_nanoseconds(mach_absolute_time(),&n);return n;}
@@ -6388,7 +6391,7 @@ static bool g15V8hTry(G15E4Ctx *e,uint32_t from,uint32_t tail) {
  volatile uint32_t *ring; uint32_t sz=0,p=0,d=0;
  if(!g15V8hWait(e,from,tail,ring,sz,p,d) || g15V8hReady(e,d))return false;
  if(g15V8HN>=64){++g15V8HSt[7];return false;}
- auto &h=g15V8H[g15V8HN++]; h.e=e; h.tail=tail; h.n=1; h.seg[0]=from; h.t0=h.tser=g15V8hNow();
+ auto &h=g15V8H[g15V8HN++]; h.hc=e->hc; h.tail=tail; h.n=1; h.seg[0]=from; h.t0=h.tser=g15V8hNow();
  ++g15V8HSt[0]; g15V8HSt[5]=g15V8HN; if(g15V8HN>g15V8HSt[6])g15V8HSt[6]=g15V8HN;
  if(g15SLOn())g15SLAdd(20,static_cast<uint32_t>(g15E8Idx(e)),e->cls,d,e->id,e->pid,tail);
  g15V8hArm();
@@ -6402,20 +6405,26 @@ static void g15V8hGo(G15E4Ctx *e,uint32_t t,uint64_t held) {
 static void g15V8hReleaseAll() {   // sob g15E4Lock
  if(!g15V8HN)return;
  const uint64_t now=g15V8hNow();
- while(g15V8HN){auto &h=g15V8H[g15V8HN-1]; ++g15V8HSt[3]; g15V8hGo(h.e,h.tail,now-h.t0); g15V8hDel(&h);}
+ while(g15V8HN){auto &h=g15V8H[g15V8HN-1]; ++g15V8HSt[3]; if(auto e=g15E4Find(h.hc))g15V8hGo(e,h.tail,now-h.t0); g15V8hDel(&h);}
+}
+static void g15V8hDropOne(G15E4Ctx *e,bool lrcOk) {   // sob g15E4Lock: o contexto vai sair (solto/troca de LRCA)
+ auto h=g15V8HN?g15V8hFind(e):nullptr; if(!h)return;
+ if(lrcOk && e->cpu){e->cpu[0x101C/4]=h->tail; g15Clf(e->cpu+0x101C/4); __asm__ volatile("mfence":::"memory");}
+ g15V8hDel(h);
 }
 static void g15V8hPump() {   // sob g15E4Lock
  if(!g15V8HN || g15E7Busy)return;
  const uint64_t now=g15V8hNow();
  for(uint32_t i=0;i<g15V8HN;) {
-  auto &h=g15V8H[i]; G15E4Ctx *e=h.e;
+  auto &h=g15V8H[i]; G15E4Ctx *e=g15E4Find(h.hc);
+  if(!e){g15V8hDel(&h);continue;}
   if(!e->cpu || !g15E7Alive(e) || g15E7Dead){g15V8hGo(e,h.tail,now-h.t0);g15V8hDel(&h);continue;}
   uint32_t k=0;
   while(k<h.n) {
    const uint32_t to=k+1<h.n?h.seg[k+1]:h.tail;
    volatile uint32_t *ring; uint32_t sz=0,p=0,d=0;
    if(g15V8hWait(e,h.seg[k],to,ring,sz,p,d) && !g15V8hReady(e,d)) {
-    if(k==0 && now-h.t0>100000000ULL && now-h.tser>100000000ULL) {   // espera velha: o valor ainda vem de alguem vivo?
+    if(k==0 && (g15V8hSerNow || (now-h.t0>100000000ULL && now-h.tser>100000000ULL))) {   // espera velha: o valor ainda vem de alguem vivo?
      h.tser=now; const uint32_t r0=g15V8C[3]; g15V8Ser(e,ring,p,sz); if(g15V8C[3]!=r0)++g15V8HSt[4];
      if(g15V8hWait(e,h.seg[k],to,ring,sz,p,d) && !g15V8hReady(e,d))break;
     } else break;
@@ -6429,6 +6438,7 @@ static void g15V8hPump() {   // sob g15E4Lock
   for(uint32_t j=k;j<h.n;++j)h.seg[j-k]=h.seg[j];
   h.n-=k; h.t0=h.tser=now; ++i;
  }
+ g15V8hSerNow=false;
 }
 static void g15V8hFire(thread_call_param_t,thread_call_param_t) {
  if(!g15E4Lock)return;
