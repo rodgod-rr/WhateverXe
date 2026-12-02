@@ -4961,6 +4961,55 @@ static void g15E4Drop(G15E4Ctx *e,bool stamp=true) {
  if(stamp)g15V8RebaseAll(true);   // v8b (v8c: com chute): os stamps dele nao vem mais; quem esperava por eles e rebaixado
  if(stamp && g15V8HSt[5]){g15V8hSerNow=true; g15V8hPump();}   // v8h: e os retidos tambem
 }
+// v8h11 (02/12): troca sincrona de contexto. A Apple (feita para o GuC 33) desliga o INHIBIT_SYN_CTX_SWITCH (bit 3 do
+// CONTEXT_CONTROL 0x2244) no 1o envio de cada contexto novo (LRI 0x2244 = 0x00080000), antes de um MI_SEMAPHORE_WAIT; com
+// isso o motor pode tirar sozinho um contexto parado numa espera sem sucesso ("Element (Synchronous context) switch on
+// un-successful wait", PRM TGL vol. 8). O i915/GuC 70 mantem o bit sempre ligado (lrc.c init_common_regs). As 3 travas
+// fotografadas (v8h9/v8h10) foram nessa troca, logo depois desse 1o envio. Aqui, no trecho novo do anel (antes de ir ao
+// GuC): LRI que desliga o bit 3 do 0x2244 vira o mesmo LRI mantendo o bit (valor | 8). debug.g15g70synsw = 1 (padrao)
+// ajusta, 0 deixa como a Apple; -wex-g15-guc70-synsw-off comeca em 0. debug.g15g70synsw_info = vistos/ajustados/ultimo.
+static volatile uint32_t *g15E7Ring(const G15E4Ctx *e,uint32_t &sz);
+static void g15E7Flush(volatile void *p,uint32_t n);
+static int g15SynSwOn=-1; static uint32_t g15SynSwN[4] {};   // 0 LRI 0x2244 vistos, 1 ajustados, 2 ultimo valor, 3 trechos lidos
+static void g15SynSwFix(const G15E4Ctx *e,uint32_t from,uint32_t to) {
+ if(g15SynSwOn<0)g15SynSwOn=checkKernelArgument("-wex-g15-guc70-synsw-off")?0:1;
+ if(!g15SynSwOn || e->cls!=0)return;   // so o RCS (classe GuC 0) recebe esse LRI
+ uint32_t sz=0; auto rg=g15E7Ring(e,sz); if(!rg || sz<0x1000 || (sz&(sz-1)))return;
+ uint32_t pp=from&(sz-1); const uint32_t end=to&(sz-1); uint32_t rem=(end+sz-pp)&(sz-1);
+ if(!rem)return; ++g15SynSwN[3];
+ auto at=[&](uint32_t j)->volatile uint32_t &{return rg[((pp+4*j)&(sz-1))/4];};
+ while(rem) {
+  const uint32_t d=at(0), ty=d>>29; uint32_t len=0, op=0xFF;
+  if(ty==0){op=(d>>23)&0x3F; len=op<0x10?1:(d&0xFF)+2;}
+  else if(ty==2 || ty==3)len=(d&0xFF)+2;
+  else break;
+  if(len*4>rem)break;
+  if(ty==0 && op==0x22 && len>=3) {
+   for(uint32_t k=1;k+1<len;k+=2) {
+    if((at(k)&0x7FFFFC)!=0x2244)continue;
+    ++g15SynSwN[0]; volatile uint32_t &v=at(k+1); const uint32_t val=v; g15SynSwN[2]=val;
+    if((val&0x80000) && !(val&8)){v=val|8; g15Clf(&v); __asm__ volatile("mfence":::"memory"); ++g15SynSwN[1];}
+   }
+  }
+  pp=(pp+4*len)&(sz-1); rem-=4*len;
+ }
+}
+static int g15SynSwSysctl SYSCTL_HANDLER_ARGS {
+ (void)arg1;(void)arg2;
+ if(g15SynSwOn<0)g15SynSwOn=checkKernelArgument("-wex-g15-guc70-synsw-off")?0:1;
+ int v=g15SynSwOn; const int e=sysctl_handle_int(oidp,&v,0,req);
+ if(!e && req->newptr)g15SynSwOn=v?1:0;
+ return e;
+}
+static int g15SynSwInfoSysctl SYSCTL_HANDLER_ARGS {
+ (void)arg1;(void)arg2;
+ char t[128];
+ snprintf(t,sizeof(t),"on %d | lri0x2244 %u | ajustados %u | ultimo %08x | trechos %u",g15SynSwOn,g15SynSwN[0],g15SynSwN[1],
+  g15SynSwN[2],g15SynSwN[3]);
+ return sysctl_handle_string(oidp,t,0,req);
+}
+SYSCTL_PROC(_debug,OID_AUTO,g15g70synsw,CTLTYPE_INT|CTLFLAG_RW|CTLFLAG_LOCKED,nullptr,0,g15SynSwSysctl,"I","");
+SYSCTL_PROC(_debug,OID_AUTO,g15g70synsw_info,CTLTYPE_STRING|CTLFLAG_RD|CTLFLAG_LOCKED,nullptr,0,g15SynSwInfoSysctl,"A","");
 static uint64_t g15E4Submit(void *,uint32_t uk,const uint32_t *desc,uint32_t cs,uint32_t,uint32_t,uint32_t tail) {
  static const uint32_t cls[6] {0,4,3,1,5,2};
  const uint32_t d0=desc[0], gc=(cs&0xFF)<6?cls[cs&0xFF]:5;
@@ -4993,6 +5042,7 @@ static uint64_t g15E4Submit(void *,uint32_t uk,const uint32_t *desc,uint32_t cs,
  if(g15V8HSt[5] && g15V8hHeld(e) && (g15E7Dead || (g15E8BanN && g15E8IsBanned(e))))g15V8hReleaseAll();   // v8h
  g15Clf(lrc+0x101C/4); __asm__ volatile("mfence":::"memory"); const uint32_t v8old=lrc[0x101C/4];   // v8: so o trecho novo
  const uint32_t v8from=g15V8hEnd(e);   // v8h: retido -> o trecho novo comeca no tail retido
+ g15SynSwFix(e,v8from,tail);   // v8h11
  if(g15SLOn())g15SLSubmit(e,v8from,tail,gc);   // v8d
  // v8h: espera de serializacao ainda nao satisfeita (ou contexto ja retido) -> o trecho fica no host: o tail nao vai a LRC
  // nem ao GuC ate o slot chegar (g15V8hPump). Fora: tarefa banida e GuC parado seguem o caminho antigo.
@@ -8675,7 +8725,7 @@ bool XE::xelpInstallHostRPS(KernelPatcher &patcher,size_t index,mach_vm_address_
     if(ready) {   // G15 #176: governador pela atividade (ligado por padrao)
         char arg[8];
         if(PE_parse_boot_argn("-wex-g15-gtgov-off",arg,sizeof(arg)))g15GtGov=0;
-        sysctl_register_oid(&sysctl__debug_g15gtgov);sysctl_register_oid(&sysctl__debug_g15gtgov_info);
+        sysctl_register_oid(&sysctl__debug_g15gtgov);sysctl_register_oid(&sysctl__debug_g15gtgov_info);sysctl_register_oid(&sysctl__debug_g15g70synsw);sysctl_register_oid(&sysctl__debug_g15g70synsw_info);
     }
     return ready;
 }
