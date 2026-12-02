@@ -6824,6 +6824,31 @@ template<typename R> static void g15SemWSnap(int i,uint32_t b,uint32_t head,cons
  }
  g15SemW[(q.seq-1)%8]=q; g15SemWLast[i]=q;
 }
+// v8h9 (02/12): fotografia dos motores no inicio da recuperacao completa, antes do STOP_RING e do GDRST. O G2H do
+// ENGINE_FAILURE chega depois da recarga quando o GuC para de responder antes (Galeria 19:23: gatilho 5, depois o 0x1009),
+// e o que o handler lia (G15Guc70E8 9..14: ACTHD 0, MI_MODE 0) ja era o motor resetado. G15Guc70HangRegs = 2 x 64 u32
+// (1a e ultima recuperacao): 0 numero, 1 ms, 2 gatilho, 3 c000; 4..24 RCS e 25..45 BCS = HEAD TAIL START CTL ACTHD
+// ACTHD_UDW IPEIR IPEHR INSTDONE INSTPS BBSTATE BBADDR BBADDR_UDW CCID EXECLIST_STATUS lo hi MI_MODE RESET_CTL EIR ESR
+// CTX_TIMESTAMP; 46 SC_INSTDONE 47/48 SC_INSTDONE_EXTRA/2 49 SAMPLER_INSTDONE 50 ROW_INSTDONE 51 0xCEC4 52 0xCEB8
+// 53 0xCEBC 54 RC_STATE 55 ack forcewake GT; 56/57 RCS id|cls<<16|st<<24, pid; 58/59 BCS; 60 ENGINE_FAILURE vistos
+// 61 G2H vistos 62 ultimo classe<<8|inst. Decodificar com tools/macos-guc70-hangregs.py.
+static uint32_t g15Hr[2][64] {}; static uint32_t g15HrN {};
+template<class R> static void g15HrSnap(R r,const uint32_t *ccid) {
+ uint32_t *s=g15Hr[g15HrN?1:0]; bzero(s,64*4); ++g15HrN;
+ uint64_t now=0; absolutetime_to_nanoseconds(mach_absolute_time(),&now);
+ s[0]=g15HrN; s[1]=static_cast<uint32_t>(now/1000000ULL); s[2]=g15E7Trig; s[3]=r(0xC000);
+ static const uint32_t ro[21] {0x34,0x30,0x38,0x3C,0x74,0x5C,0x64,0x68,0x6C,0x70,0x110,0x140,0x168,0x180,0x234,0x238,
+  0x9C,0xD0,0xB0,0xB8,0x3A8};
+ static const uint32_t eb[2] {0x2000,0x22000};
+ for(int i=0;i<2;++i)for(int j=0;j<21;++j)s[4+i*21+j]=r(eb[i]+ro[j]);
+ static const uint32_t go[10] {0x7100,0x7104,0x7108,0xE160,0xE164,0xCEC4,0xCEB8,0xCEBC,0xA094,0x130044};
+ for(int j=0;j<10;++j)s[46+j]=r(go[j]);
+ for(int i=0;i<2;++i)if(ccid[i])for(uint32_t k=0;k<g15E4TabN;++k) {
+  auto &o=g15E4Tab[k]; if(!o.st || !o.cpu || (o.cpu[0x1024/4]&~0xFFFU)!=ccid[i])continue;
+  s[56+2*i]=o.id|(static_cast<uint32_t>(o.cls)<<16)|(static_cast<uint32_t>(o.st)<<24); s[57+2*i]=o.pid; break;
+ }
+ s[60]=g15E4Ev[4]; s[61]=g15E4Ev[0]; s[62]=g15E7[8];
+}
 struct G15E7Snap {uint32_t off,val;bool masked;};
 static G15E7Snap g15E7Snaps[320] {};
 static uint8_t g15E7G[g15E4TabN] {};
@@ -6845,6 +6870,7 @@ static bool g15E7Full() {
  // LRCA (R1 15:52: 0x80)
  for(int i=0;i<4;++i)if(on[i]){head[i]=r(eb[i]+0x34)&0x1FFFFC;tail[i]=r(eb[i]+0x30)&0x1FFFF8;ccid[i]=r(eb[i]+0x38)&~0xFFFU;}
  g15E7[22]=r(0x20D0);
+ g15HrSnap(r,ccid);   // v8h9
  if(!checkKernelArgument("-wex-g15-guc70-nosemw"))for(int i=0;i<2;++i)g15SemWSnap(i,eb[i],head[i],ccid,r);
  uint32_t n=0;
  auto add=[&](uint32_t off,bool masked){if(n<320){g15E7Snaps[n]={off,r(off),masked};++n;}};
@@ -7113,6 +7139,7 @@ static void g15E7Fire(thread_call_param_t,thread_call_param_t) {
  g15E7Trig=0; g15E7Busy=0;
  IOLockUnlock(g15E4Lock);
  g15E8Signal();   // etapa 8: stamps concluidos (desregistro, banimento) avisados a Apple, fora da trava
+ if(g15HrN)IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70HangRegs",g15Hr,sizeof(g15Hr));   // v8h9
  IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70E7",g15E7,sizeof(g15E7));
  IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70E8",g15E8,sizeof(g15E8));IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70V8",g15V8C,sizeof(g15V8C));
 }
