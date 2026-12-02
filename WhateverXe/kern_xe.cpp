@@ -6144,7 +6144,7 @@ template<typename R> static void g15SemWSnap(int i,uint32_t b,uint32_t head,cons
   for(uint32_t back=0;back<=32;back+=4) {   // o comando no head, ou o que cobre o head (ate 8 dw antes)
    const uint32_t p=(head+sz-back)&(sz-1), d=ring[p/4];
    if((d>>29)!=0 || ((d>>23)&0x3F)!=0x1C)continue;
-   const uint32_t len=(d&0xFF)+2; if(len<4 || len*4<=back)continue;
+   const uint32_t len=(d&0xFF)+2; if(len<4 || len*4<back)continue;   // v7c: head logo depois do comando (o parser ja o consumiu) conta
    q.hdr=d; q.data=ring[((p+4)&(sz-1))/4]; q.alo=ring[((p+8)&(sz-1))/4]; q.ahi=ring[((p+12)&(sz-1))/4]&0xFFFF;
    adr=(q.alo|(static_cast<uint64_t>(q.ahi)<<32))&~3ULL; break;
   }
