@@ -4238,6 +4238,12 @@ static bool g15DisplayFwGate() {
 // G15 GuC 70 (etapa 1, docs/GUC70-PLANO.md): estado da troca/ADS 70, preenchido por g15Guc70Swap e g15Ads70Build.
 // g15Guc70On: definido no topo (etapa 6, batch de contexto)
 static uint32_t g15Guc70Ver {}, g15Guc70Dma {}, g15Guc70Priv {};
+// Etapa 9B.3 (fatia 1): -wex-g15-guc70-extfw = o firmware 70 vem do kext G15Guc (lido do G15GucFw.kext), que o copia
+// sobre o blob 33 da Apple (+0xE0400) e troca os 3 tamanhos na entrada de IGHardwareGuC::withOptions. O WEX nao copia
+// nem embute nada: le o cabecalho CSS do blob ja trocado no ADS (g15Guc70ExtLoad). g15Guc70Fw/Len = origem da copia
+// propria da etapa 7 (embutido ou o blob da Apple trocado).
+static const uint8_t *g15Guc70Fw {}; static uint32_t g15Guc70FwLen {};
+static bool g15Guc70Ext {}; static const uint8_t *g15Guc70AppleBlob {};
 static uint32_t g15Guc70Rec[16] {};   // G15GucAds70: ads ggtt, tamanho, log ggtt, priv off, devid, fusivel, vd, ve, dbs, estado, prm[0..5]
 static volatile uint32_t *g15Guc70LogVa {};   // 1a pagina do log do GuC (estados dos buffers)
 static volatile uint32_t *g15Guc70CtbVa {};   // etapa 2: blob do CTB 70 (descritores H2G/G2H, H2G 4K, G2H 16K)
@@ -5396,6 +5402,12 @@ __attribute__((noinline)) static const char *g15Guc35Swap(KernelPatcher &patcher
 #define G15_HAVE_GUC70 1
 #endif
 __attribute__((noinline)) static const char *g15Guc70Swap(KernelPatcher &patcher,mach_vm_address_t address,size_t size) {
+ if(checkKernelArgument("-wex-g15-guc70-extfw")) {   // 9B.3: o G15Guc troca o firmware depois; aqui so o modo 70
+  if(size<0xE0400+0x66300)return "ExtSize";
+  g15Guc70AppleBlob=reinterpret_cast<const uint8_t *>(address+0xE0400);
+  g15Guc70Ext=true; g15Guc70On=true;
+  return "External";
+ }
 #ifndef G15_HAVE_GUC70
  (void)patcher;(void)address;(void)size;return "NotBuiltIn";
 #else
@@ -5426,7 +5438,7 @@ __attribute__((noinline)) static const char *g15Guc70Swap(KernelPatcher &patcher
   patcher.applyLookupPatch(&patch,reinterpret_cast<uint8_t *>(address+x.at),x.n+1);patcher.clearError();
   if(memcmp(reinterpret_cast<void *>(address+x.at),x.r,x.n))return "PatchFailed";
  }
- g15Guc70Ver=ver; g15Guc70Dma=dma; g15Guc70Priv=d(0x78); g15Guc70On=true;
+ g15Guc70Ver=ver; g15Guc70Dma=dma; g15Guc70Priv=d(0x78); g15Guc70On=true; g15Guc70Fw=fw; g15Guc70FwLen=static_cast<uint32_t>(len);
  return "Swapped70";
 #endif
 }
@@ -5583,16 +5595,14 @@ static void g15Ads70Build(void *guc,volatile uint8_t *mmio) {
  __asm__ volatile("mfence":::"memory");
  if(g15AccelTransferOwn && (*reinterpret_cast<volatile uint32_t *>(accel+0x1190)&0x20))g15AccelTransferOwn(accel,buf,1);
  rec[9]=1;
-#ifdef G15_HAVE_GUC70
  // etapa 7: copia do firmware (cabecalho + ucode + RSA) para a recarga depois de um reset
- if(!g15E7FwVa && g15Guc70Dma && g15Guc70Dma+0x100<=tgl_guc_70_bin_len) {
+ if(!g15E7FwVa && g15Guc70Fw && g15Guc70Dma && g15Guc70Dma+0x100<=g15Guc70FwLen) {
   if(auto fb=g15SmbWithOptions(*reinterpret_cast<void **>(accel+0x150),al(g15Guc70Dma+0x100),2,0)) {
    auto fva=reinterpret_cast<uint8_t *>(g15SmbVa(fb)); const uint64_t fg=g15MbGpuVa(fb);
-   if(fva && !(fg&0xFFF)){memcpy(fva,tgl_guc_70_bin,g15Guc70Dma+0x100);for(uint32_t o=0;o<g15Guc70Dma+0x100;o+=64)g15Clf(fva+o);
+   if(fva && !(fg&0xFFF)){memcpy(fva,g15Guc70Fw,g15Guc70Dma+0x100);for(uint32_t o=0;o<g15Guc70Dma+0x100;o+=64)g15Clf(fva+o);
     __asm__ volatile("mfence":::"memory");g15E7FwVa=fva;g15E7FwG=fg;}
   }
  }
-#endif
 }
 
 // ===== Etapa 7 do GuC 70: recuperacao (ver o comentario de g15E7 junto do g15Ct70OnEvent) =====
@@ -6486,7 +6496,22 @@ static uint64_t g15EvtTimeoutWrap(void *self,uint64_t idx,uint64_t c,uint64_t d,
  return reinterpret_cast<uint64_t(*)(void *,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t)>(g15EvtTimeoutOrg)(self,idx,c,d,e,f);
 }
 static mach_vm_address_t g15AdsOrg {};
+// 9B.3: no modo -extfw o blob da Apple ja tem de estar trocado pelo G15Guc (withOptions roda antes do ADS). Sem o 70 la,
+// o driver falaria 70 com o firmware 33: panic claro em vez de trava (falta o G15Guc ou o G15GucFw.kext).
+static void g15Guc70ExtLoad() {
+ if(!g15Guc70Ext || g15Guc70Ver)return;
+ const uint8_t *fw=g15Guc70AppleBlob; auto d=[&](size_t o){uint32_t v;memcpy(&v,fw+o,4);return v;};
+ const uint32_t hdw=d(4),sdw=d(0x18),key=d(0x1C),ver=d(0x40), dma=0x80+(sdw-hdw)*4;
+ const char *g15guc=nullptr;
+ if(auto o=IORegistryEntry::getRegistryRoot()->getProperty("G15Guc"))if(auto st=OSDynamicCast(OSString,o))g15guc=st->getCStringNoCopy();
+ if(d(0)!=6 || d(0x10)!=0x8086 || ((ver>>16)&0xFF)!=70 || key*4!=0x100 || sdw<=hdw || dma+0x100>0x66300)
+  panic("G15 GuC 70 extfw: firmware 70 ausente no blob da Apple (versao %08x, G15Guc=%s); falta o G15Guc ou o G15GucFw.kext",
+   ver,g15guc?g15guc:"ausente");
+ g15Guc70Ver=ver; g15Guc70Dma=dma; g15Guc70Priv=d(0x78); g15Guc70Fw=fw; g15Guc70FwLen=dma+0x100;
+}
+
 static uint64_t g15AdsWrap(void *guc) {
+ g15Guc70ExtLoad();
  const uint64_t r=reinterpret_cast<uint64_t(*)(void *)>(g15AdsOrg)(guc);
  if(g15Guc70On && guc) {   // etapa 1 do GuC 70: ADS e parametros proprios (o ADS 33 da Apple fica sem uso)
   auto accel=*reinterpret_cast<uint8_t **>(static_cast<uint8_t *>(guc)+0x38);
