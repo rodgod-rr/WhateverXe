@@ -5051,6 +5051,33 @@ static void g15E4Run(G15E4Ctx *e,uint32_t tail) {
 // (hash, releaseContextId, sem MMIO nem H2G). -wex-g15-guc70-nodetach volta ao comportamento antigo.
 static void (*g15E4Detach)(void *,const void *) {};
 static uint32_t g15E4DetachN {};
+// v8h8 (02/12): IGScheduler4::isContextIdle(hc) (0x1e030, vtable+0x168) e a pergunta do coletor da Apple
+// (IGHardwareContext::check) antes de soltar um contexto. O original vai ao isKmdContextIdle do 33, que le um campo do
+// pool de contextos que so o firmware 33 escreve: no 70 o contexto valia "ocioso" logo apos o Attach, mesmo com trabalho
+// na GPU. Aqui a resposta e a do GuC 70 (como o i915 so solta o contexto com os pedidos aposentados): ocupado so se esta
+// ligado no GuC (st 3) com a LRC andando (head != tail) ou com trecho retido na fila do host; nao registrado, st 5
+// (fora do GuC depois da recarga) ou tarefa banida = ocioso (nada mais vai rodar; o PreFree completa os stamps). GuC
+// parado (recuperacao) = ocupado ate a recarga. Lock ocupado = ocupado (o coletor tenta de novo em 1 s).
+// G15Guc70GcIdle: chamadas, ociosos, ocupados (LRC andando), ocupados (retido), lock/GuC parado.
+// -wex-g15-guc70-nogcidle volta ao original.
+static uint32_t g15GcIdleSt[5] {};
+static bool g15GcIdle(void *,const uint8_t *hc) {
+ ++g15GcIdleSt[0];
+ if(g15E7Dead || !g15E4Lock || !IOLockTryLock(g15E4Lock)){++g15GcIdleSt[4];return false;}
+ bool idle=true;
+ if(auto e=g15E4Find(reinterpret_cast<uint64_t>(hc))) {
+  if(e->st==3 && !(g15E8BanN && g15E8IsBanned(e))) {
+   if(g15V8HSt[5] && g15V8hHeld(e)){idle=false;++g15GcIdleSt[3];}
+   else if(e->cpu) {
+    g15Clf(e->cpu+0x1000/4); __asm__ volatile("mfence":::"memory");
+    if((e->cpu[0x1014/4]&0x1FFFFC)!=(e->cpu[0x101C/4]&0x1FFFF8)){idle=false;++g15GcIdleSt[2];}
+   }
+  }
+ }
+ IOLockUnlock(g15E4Lock);
+ if(idle)++g15GcIdleSt[1];
+ return idle;
+}
 static void g15E4Free(void *sched,const uint8_t *hc) {
  void *guc=sched?*reinterpret_cast<void *const *>(static_cast<const uint8_t *>(sched)+0x488):nullptr;
  if(guc && g15E4InvTlb)g15E4InvTlb(guc);
@@ -5331,6 +5358,7 @@ static void g15E4Census() {
  static bool frozen {};
  if(t[7]>=150 && !frozen && g15SLOn()){frozen=true; g15SLAdd(22,0xFF,0,t[7],t[0],0,t[20]);}
  g15SLEmDump();
+ IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70GcIdle",g15GcIdleSt,sizeof(g15GcIdleSt));   // v8h8
  IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70Tab",g15E4Tab2,sizeof(g15E4Tab2));
 }
 extern "C" void g15E7FreeThunk();
@@ -5401,6 +5429,10 @@ static void g15E3Install(KernelPatcher &patcher,mach_vm_address_t address,size_t
  if(e4 && g15E4Lock && !checkKernelArgument("-wex-g15-guc70-nocanal")) {   // 7b: resetGraphicsEngine sem GDRST no modo 70
   static const uint8_t pRge[12] {0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54};   // 0x43576
   IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70E7Rge",g15E3Entry(patcher,address,size,0x43576,pRge,reinterpret_cast<const void *>(g15E7ResetEngine)));
+ }
+ if(e4 && g15E4Lock && !checkKernelArgument("-wex-g15-guc70-nogcidle")) {   // 8b v8h8: isContextIdle do coletor
+  static const uint8_t pGcI[12] {0x55,0x48,0x89,0xe5,0x48,0x8b,0xbf,0x88,0x04,0x00,0x00,0x48};   // 0x1e030
+  IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70GcIdlePatch",g15E3Entry(patcher,address,size,0x1e030,pGcI,reinterpret_cast<const void *>(g15GcIdle)));
  }
  if(e4 && !checkKernelArgument("-wex-g15-guc70-nostampidx")) {   // 8b v8f
   static const uint8_t pNsi[12] {0x55,0x48,0x89,0xe5,0x48,0x8d,0x05,0x8b,0x92,0x0b,0x00,0x5d};   // 0x1e15a getNextStampIndex
