@@ -4424,6 +4424,16 @@ static bool g15E7HangPanic() {static int v=-1;if(v<0)v=checkKernelArgument("-wex
 // 8b: 44 desregistros pendentes sem conclusao (-wex-g15-guc70-nodropstamp), 45 CAT resolvidos no registro, 46 CAT com a VA
 // no batch pendente ou no BBADDR, 47 CAT em PDE/PDP/PML4 (tipo != 0: tabela inteira solta)
 static uint32_t g15E8[48] {};
+// 8b v7 (02/12, panic de laco 10:48 sem CAT: BCS e RCS em MI_SEMAPHORE_WAIT, um esperando o sinal do outro). Na
+// recuperacao completa, antes do reset, por motor (RCS, BCS): IPEHR, ACTHD, RING_CTL, MI_MODE, o contexto no motor
+// (RING_START = +0x1024 da imagem), o MI_SEMAPHORE_WAIT no head do anel dele (dados, endereco, operacao) e quem escreve
+// esse endereco no trabalho PENDENTE de outro contexto (MI_STORE_DATA_IMM 0x20, MI_FLUSH_DW 0x26, PIPE_CONTROL com
+// escrita pos-sync). sig = id | classe << 16 | st << 20 | tipo << 24 (1 SDI, 2 FLUSH_DW, 3 PIPE_CONTROL) | no motor
+// << 28 (bit 0 RCS, 1 BCS); 0xFFFFFFFF = ninguem pendente escreve la; hdr 0 = sem MI_SEMAPHORE_WAIT perto do head.
+// IORegistry G15Guc70SemW (8 ultimos) e o par RCS/BCS da ultima recuperacao no panic. Chave: -wex-g15-guc70-nosemw.
+struct G15SemW {uint32_t seq,eng,ipehr,acthd,ctl,mode,head,ctx,pid,hdr,data,alo,ahi,sig,sigpid,sigval;};
+static G15SemW g15SemW[8] {}; static uint32_t g15SemWN {};
+static G15SemW g15SemWLast[2] {};
 static volatile uint32_t g15E8WakeCheck {};
 static uint32_t g15E8Cls[4] {};   // envios por classe GuC (render, video, videoenhance, copia): G15Guc70Cls
 static uintptr_t g15E4SelfPid {};
@@ -4782,7 +4792,7 @@ static int g15E4State(char *out,size_t n) {
   g15Ct70Sem,r(0xC71C),r(0x2180),r(0x22180),r(0x2068),r(0x22068),r(0x130044));
 }
 __attribute__((noreturn,noinline)) static void g15E4Panic(const char *what,uint32_t v0,uint32_t v1,uint32_t v2) {
- static char msg[2800];
+ static char msg[3300];
  int k=snprintf(msg,sizeof(msg),"G15 GuC70 etapa5: %s (%08x %08x %08x) | ",what,v0,v1,v2);
  if(k>0 && static_cast<size_t>(k)<sizeof(msg))g15E4State(msg+k,sizeof(msg)-k);
  // Etapa 6 v2: reset (GDRST, RESET_CTL dos motores), VCS e o ultimo FAST_REQUEST (acao, id)
@@ -4811,6 +4821,11 @@ __attribute__((noreturn,noinline)) static void g15E4Panic(const char *what,uint3
   if(L6+80<sizeof(msg))snprintf(msg+L6,sizeof(msg)-L6," | v4 recargas %u rereg %u wakesemready %u gold %x",g15E8[36],g15E8[37],g15E8[38],g15E7GoldDone);
   const size_t L7=strnlen(msg,sizeof(msg));
   if(L7+80<sizeof(msg))snprintf(msg+L7,sizeof(msg)-L7," | v5 dormir %u c000 %08x regctb %u gancho %x",g15E8[40],g15E8[41],g15E8[42],g15E8[43]);
+  for(int i=0;i<2;++i) {   // 8b v7: semaforo preso no RCS e no BCS na ultima recuperacao
+   const auto &q=g15SemWLast[i]; const size_t L8=strnlen(msg,sizeof(msg));
+   if(L8+190<sizeof(msg))snprintf(msg+L8,sizeof(msg)-L8," | semw%u %s n %u ipehr %08x acthd %08x ctl %08x mode %08x h %x ctx %x pid %u sw %08x d %08x a %04x%08x sig %08x pid %u v %08x",
+    i,i?"bcs":"rcs",q.seq,q.ipehr,q.acthd,q.ctl,q.mode,q.head,q.ctx,q.pid,q.hdr,q.data,q.ahi,q.alo,q.sig,q.sigpid,q.sigval);
+  }
  }
  panic("%s",msg);
 }
@@ -5053,6 +5068,7 @@ static bool g15E4Tick() {
  IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70Rps",g15E6Rps,sizeof(g15E6Rps));
  IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70Cls",g15E8Cls,sizeof(g15E8Cls));
  IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70Cat",g15E8CatLog,sizeof(g15E8CatLog));
+ IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70SemW",g15SemW,sizeof(g15SemW));
  s[23]=static_cast<uint32_t>(g15E5PendOn); s[27]=r(0x190038); s[28]=r(0x1900E8); s[29]=r(0x130044); s[30]=r(0xA188);
  IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70E4St",s,sizeof(g15E4St));
  IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70E4Ev",g15E4Ev,sizeof(g15E4Ev));
@@ -6104,6 +6120,58 @@ static uint32_t g15E7Load() {
 // recarrega o GuC, sobe o CTB e reenvia os contextos com trabalho. Culpado = contexto do CAT error, contexto no CCID de
 // um motor pedido (falha/vigia) ou com anel pendente (timeout); sem nenhum, os contextos com trabalho pendente na LRC
 // (da classe dos motores pedidos). Culpado: imagem limpa + anel anulado; inocente no motor: retoma do head vivo.
+// 8b v7: le o MI_SEMAPHORE_WAIT preso no motor i (0 RCS, 1 BCS) e procura quem escreve o endereco (ver g15SemW).
+static G15E4Ctx *g15SemWCtx(uint32_t rs) {   // contexto cujo CTX_RING_START (+0x1024 da imagem) = RING_START do motor
+ if(!rs)return nullptr;
+ for(uint32_t k=0;k<g15E4TabN;++k){auto &e=g15E4Tab[k]; if(!e.st || !e.cpu)continue; g15E7Flush(e.cpu+0x1024/4,4);
+  if((e.cpu[0x1024/4]&~0xFFFU)==rs)return &e;}
+ return nullptr;
+}
+template<typename R> static void g15SemWSnap(int i,uint32_t b,uint32_t head,const uint32_t *rsAll,R r) {
+ const uint32_t rs=rsAll[i];
+ G15SemW q {}; q.seq=++g15SemWN; q.eng=static_cast<uint32_t>(i); q.ipehr=r(b+0x68); q.acthd=r(b+0x74); q.ctl=r(b+0x3C);
+ q.mode=r(b+0x9C); q.head=head; q.sig=0xFFFFFFFF;
+ G15E4Ctx *e=g15SemWCtx(rs);
+ uint32_t sz=0; volatile uint32_t *ring=(e && g15E7Alive(e))?g15E7Ring(e,sz):nullptr;
+ if(e){q.ctx=e->id; q.pid=e->pid;}
+ uint64_t adr=0;
+ if(ring) {
+  g15E7Flush(ring,sz);
+  for(uint32_t back=0;back<=32;back+=4) {   // o comando no head, ou o que cobre o head (ate 8 dw antes)
+   const uint32_t p=(head+sz-back)&(sz-1), d=ring[p/4];
+   if((d>>29)!=0 || ((d>>23)&0x3F)!=0x1C)continue;
+   const uint32_t len=(d&0xFF)+2; if(len<4 || len*4<=back)continue;
+   q.hdr=d; q.data=ring[((p+4)&(sz-1))/4]; q.alo=ring[((p+8)&(sz-1))/4]; q.ahi=ring[((p+12)&(sz-1))/4]&0xFFFF;
+   adr=(q.alo|(static_cast<uint64_t>(q.ahi)<<32))&~3ULL; break;
+  }
+ }
+ if(adr) for(uint32_t k=0;k<g15E4TabN && q.sig==0xFFFFFFFF;++k) {   // quem escreve adr no trabalho pendente
+  auto &o=g15E4Tab[k]; if(&o==e || !o.st || !o.cpu || !g15E7Alive(&o))continue;
+  uint32_t osz=0; auto orr=g15E7Ring(&o,osz); if(!orr)continue;
+  g15E7Flush(o.cpu+0x1000/4,0x40);
+  uint32_t pp=(o.cpu[0x1014/4]&0x1FFFFC)&(osz-1); const uint32_t end=(o.cpu[0x101C/4]&0x1FFFF8)&(osz-1);
+  uint32_t rem=(end+osz-pp)&(osz-1); if(!rem)continue;
+  g15E7Flush(orr,osz);
+  auto at=[&](uint32_t j){return orr[((pp+4*j)&(osz-1))/4];};
+  while(rem) {
+   const uint32_t d=orr[pp/4], ty=d>>29; uint32_t len=0, op=0xFF, kind=0; uint64_t a=0; uint32_t v=0;
+   if(ty==0){op=(d>>23)&0x3F; len=op<0x10?1:(d&0xFF)+2;}
+   else if(ty==2 || ty==3)len=(d&0xFF)+2;
+   else break;
+   if(len*4>rem)break;
+   if(ty==0 && op==0x20 && len>=4){a=at(1)|(static_cast<uint64_t>(at(2)&0xFFFF)<<32); v=at(3); kind=1;}
+   else if(ty==0 && op==0x26 && len>=4 && (d&0xC000)){a=at(1)|(static_cast<uint64_t>(at(2)&0xFFFF)<<32); v=at(3); kind=2;}
+   else if((d>>16)==0x7A00 && len>=5 && (at(1)&0xC000)){a=at(2)|(static_cast<uint64_t>(at(3)&0xFFFF)<<32); v=at(4); kind=3;}
+   if(kind && (a&~7ULL)==(adr&~7ULL)) {
+    uint32_t onEng=0; for(int j=0;j<2;++j)if(rsAll[j] && (o.cpu[0x1024/4]&~0xFFFU)==rsAll[j])onEng|=1U<<j;
+    q.sig=o.id|(static_cast<uint32_t>(o.cls)<<16)|(static_cast<uint32_t>(o.st&0xF)<<20)|(kind<<24)|(onEng<<28);
+    q.sigpid=o.pid; q.sigval=v; break;
+   }
+   pp=(pp+4*len)&(osz-1); rem-=4*len;
+  }
+ }
+ g15SemW[(q.seq-1)%8]=q; g15SemWLast[i]=q;
+}
 struct G15E7Snap {uint32_t off,val;bool masked;};
 static G15E7Snap g15E7Snaps[320] {};
 static uint8_t g15E7G[g15E4TabN] {};
@@ -6125,6 +6193,7 @@ static bool g15E7Full() {
  // LRCA (R1 15:52: 0x80)
  for(int i=0;i<4;++i)if(on[i]){head[i]=r(eb[i]+0x34)&0x1FFFFC;tail[i]=r(eb[i]+0x30)&0x1FFFF8;ccid[i]=r(eb[i]+0x38)&~0xFFFU;}
  g15E7[22]=r(0x20D0);
+ if(!checkKernelArgument("-wex-g15-guc70-nosemw"))for(int i=0;i<2;++i)g15SemWSnap(i,eb[i],head[i],ccid,r);
  uint32_t n=0;
  auto add=[&](uint32_t off,bool masked){if(n<320){g15E7Snaps[n]={off,r(off),masked};++n;}};
  if(g15E7AdsVa && g15E6[10]) {
