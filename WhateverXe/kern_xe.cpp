@@ -4424,6 +4424,19 @@ static bool g15E7HangPanic() {static int v=-1;if(v<0)v=checkKernelArgument("-wex
 // 8b: 44 desregistros pendentes sem conclusao (-wex-g15-guc70-nodropstamp), 45 CAT resolvidos no registro, 46 CAT com a VA
 // no batch pendente ou no BBADDR, 47 CAT em PDE/PDP/PML4 (tipo != 0: tabela inteira solta)
 static uint32_t g15E8[48] {};
+// 8b v8 (02/12, docs/GUC70-PLANO.md "8b v7b"): o escalonador 4 da Apple serializa os envios por indice de stamp
+// (serializeSubmission: MI_SEMAPHORE_WAIT no slot do proprio indice, compartilhado entre contextos). Descartar o anel
+// (head = tail) apagava as escritas de stamp do contexto e o proximo da fila no indice esperava para sempre. v8 = o
+// __i915_request_skip: o trabalho do culpado/banido vira NOP mas os stamps (PIPE_CONTROL, MI_FLUSH_DW, MI_STORE_DATA_IMM,
+// MI_STORE_REGISTER_MEM), MI_USER_INTERRUPT e a espera de serializacao ficam, e o contexto roda ate o fim, na ordem.
+// A espera de serializacao so e anulada se ninguem vivo vai escrever o valor (orfa). -wex-g15-guc70-noskip = como a v7.
+// G15Guc70V8: 0 pulos, 1 dwords anulados, 2 esperas de serializacao mantidas, 3 orfas anuladas, 4 envios banidos
+// pulados, 5 Force pulados, 6 descartes pulados, 7 banidos pulados na recuperacao/resync
+static uint32_t g15V8C[8] {};
+static bool g15V8() {static int v=-1;if(v<0)v=checkKernelArgument("-wex-g15-guc70-noskip")?0:1;return v;}
+struct G15E4Ctx;
+static bool g15V8SerKeep(const struct G15E4Ctx *e,uint64_t adr,uint32_t data);
+static void g15V8Skip(struct G15E4Ctx *e,uint32_t h,uint32_t t);
 // 8b v7 (02/12, panic de laco 10:48 sem CAT: BCS e RCS em MI_SEMAPHORE_WAIT, um esperando o sinal do outro). Na
 // recuperacao completa, antes do reset, por motor (RCS, BCS): IPEHR, ACTHD, RING_CTL, MI_MODE, o contexto no motor
 // (RING_START = +0x1024 da imagem), o MI_SEMAPHORE_WAIT no head do anel dele (dados, endereco, operacao) e quem escreve
@@ -4908,9 +4921,13 @@ static uint64_t g15E4Submit(void *,uint32_t uk,const uint32_t *desc,uint32_t cs,
   const int p=reinterpret_cast<int (*)()>(g15E4SelfPid)();
   if(p>0){e->pid=static_cast<uint32_t>(p);if(s[15] && e->pid==s[15])g15E8WsTask=*reinterpret_cast<void *const *>(hc+0x58);}
  }
+ g15Clf(lrc+0x101C/4); __asm__ volatile("mfence":::"memory"); const uint32_t v8old=lrc[0x101C/4];   // v8: so o trecho novo
  lrc[0x101C/4]=tail; g15Clf(lrc+0x101C/4); __asm__ volatile("mfence":::"memory");
  // Etapa 8: tarefa banida -> o trabalho e descartado aqui (head = tail) e o stamp concluido; nada vai ao GuC
- if(g15E8BanN && g15E8IsBanned(e)){g15E8BanSubmit(e,tail);IOLockUnlock(g15E4Lock);return 1;}
+ if(g15E8BanN && g15E8IsBanned(e)) {
+  if(g15V8()){g15V8Skip(e,v8old,tail);++g15V8C[4];}   // v8: vai ao GuC como NOP + stamps
+  else {g15E8BanSubmit(e,tail);IOLockUnlock(g15E4Lock);return 1;}
+ }
  // Etapa 7: com o GuC parado (ENGINE_FAILURE) o tail fica so na LRC; a recuperacao reenvia todo contexto com trabalho.
  if(g15E7Dead){++g15E7[25];IOLockUnlock(g15E4Lock);return 1;}
  if(e->st==5) {   // novo, ou vindo de antes de uma recarga do GuC (etapa 7)
@@ -5068,7 +5085,7 @@ static bool g15E4Tick() {
  g15E6RpsStart();
  if(!g15E7Busy)g15E7Golden();   // etapa 7: golden contexts no ADS (RCS da imagem segura da Apple; demais de um contexto ocioso)
  IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70E7",g15E7,sizeof(g15E7));
- IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70E8",g15E8,sizeof(g15E8));
+ IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70E8",g15E8,sizeof(g15E8));IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70V8",g15V8C,sizeof(g15V8C));
  IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70Rps",g15E6Rps,sizeof(g15E6Rps));
  IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70Cls",g15E8Cls,sizeof(g15E8Cls));
  IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70Cat",g15E8CatLog,sizeof(g15E8CatLog));
@@ -5708,9 +5725,11 @@ static void g15E7Nop(const G15E4Ctx *e,uint32_t h,uint32_t t,bool semOnly=false,
   if(adr && na && op==0x1C && len>=4) {
    const uint64_t a=(ring[((p+8)&(sz-1))/4]|(static_cast<uint64_t>(ring[((p+12)&(sz-1))/4]&0xFFFF)<<32))&~3ULL;
    if(col){bool have=false;for(uint32_t k=0;k<*na;++k)if(adr[k]==a)have=true;if(!have && *na<8){adr[(*na)++]=a;++g15E8[24];}}
-   else for(uint32_t k=0;k<*na;++k)if(adr[k]==a){for(uint32_t j=0;j<len;++j)ring[((p+4*j)&(sz-1))/4]=0;++g15E7[17];++g15E8[25];break;}
+   else if(!(g15V8() && g15V8SerKeep(e,a,ring[((p+4)&(sz-1))/4])))for(uint32_t k=0;k<*na;++k)if(adr[k]==a){for(uint32_t j=0;j<len;++j)ring[((p+4*j)&(sz-1))/4]=0;++g15E7[17];++g15E8[25];break;}
   }
   else if((op==0x31 && !semOnly) || op==0x1C) {
+   if(op==0x1C && len>=4 && g15V8() && g15V8SerKeep(e,(ring[((p+8)&(sz-1))/4]|(static_cast<uint64_t>(ring[((p+12)&(sz-1))/4]&0xFFFF)<<32))&~3ULL,
+      ring[((p+4)&(sz-1))/4])){p=(p+4*len)&(sz-1); rem-=4*len; continue;}
    for(uint32_t k=0;k<len;++k)ring[((p+4*k)&(sz-1))/4]=0;
    if(op==0x31)++g15E7[16]; else ++g15E7[17];
   }
@@ -5887,6 +5906,12 @@ static void g15E7Force(G15E4Ctx *e) {   // sob g15E4Lock
  }
  // etapa 8 v3: conclui so os stamps do proprio contexto (o indice e compartilhado: slot = enviado concluia o trabalho
  // pendente de outros, ex. o WindowServer, que perdia a memoria com a GPU ainda usando -> rajada de CAT do contexto 6)
+ if(g15V8() && g15E7Alive(e)) {   // v8: o restante vira NOP + stamps e roda (a espera orfa e anulada)
+  g15E7Flush(e->cpu+0x1000/4,0x40);
+  g15V8Skip(e,e->cpu[0x1014/4],e->cpu[0x101C/4]); ++g15V8C[5];
+  if(e->st==1 && !g15E7Dead && g15E8Pending(e))g15E7Enable(e);
+  return;
+ }
  if(!g15E8Off() && g15E7Alive(e) && g15E8Pending(e)){if(g15E8Complete(e))++g15E8[32];else ++g15E8[33];}
  g15E7Flush(e->cpu+0x1000/4,0x40);
  g15E7Fix(e,e->cpu[0x101C/4],false);
@@ -5979,6 +6004,50 @@ static bool g15E8Complete(G15E4Ctx *e) {
  ++g15E8[4]; g15E8[27]=adv;
  return true;
 }
+// v8: a espera MI_SEMAPHORE_WAIT (adr, data, GTE) e a de serializacao do proprio indice (slot do canal do contexto) e
+// algum contexto vivo ainda escreve >= data nesse indice (ou o slot ja passou)? Entao fica (a ordem do indice se mantem).
+static bool g15V8SerKeep(const G15E4Ctx *e,uint64_t adr,uint32_t data) {
+ if(!e || !g15E7Alive(e))return false;
+ const int32_t idx=g15E8Idx(e); auto hc=reinterpret_cast<const uint8_t *>(e->hc); auto accel=g15E7Accel;
+ auto rb=*reinterpret_cast<const uint8_t *const *>(hc+0xb0);
+ auto em=accel?*reinterpret_cast<uint8_t *const *>(accel+0x380):nullptr;
+ if(idx<0 || !rb || !em)return false;
+ const uint64_t base=*reinterpret_cast<const uint64_t *>(rb+0x28)&0xFFFFFFFFFFFCULL;
+ if(!base || adr!=base+static_cast<uint64_t>(idx)*64)return false;   // nao e a serializacao do proprio indice
+ auto slots=*reinterpret_cast<volatile uint32_t *volatile **>(em+0x28);
+ volatile uint32_t *slot=slots?slots[idx]:nullptr; if(!slot)return false;
+ const uint32_t cur=*slot, sent=*reinterpret_cast<volatile uint32_t *>(em+0xFC+static_cast<size_t>(idx)*24);
+ bool keep=static_cast<int32_t>(cur-data)>=0;
+ for(uint32_t i=0;i<g15E4TabN && !keep;++i) {
+  auto &o=g15E4Tab[i]; if(!o.st || !o.cpu || !g15E7Alive(&o) || g15E8Idx(&o)!=idx || !g15E8Pending(&o))continue;
+  uint32_t lo=0,hi=0; if(g15E8StampScan(&o,cur,sent,lo,hi) && static_cast<int32_t>(hi-data)>=0)keep=true;
+ }
+ ++g15V8C[keep?2:3];
+ return keep;
+}
+// v8: anula o anel de h ate t menos stamps/interrupcoes/PIPE_CONTROL e a espera de serializacao mantida (g15V8SerKeep).
+static void g15V8Skip(G15E4Ctx *e,uint32_t h,uint32_t t) {
+ uint32_t sz=0; auto ring=g15E7Ring(e,sz); if(!ring)return;
+ uint32_t p=(h&0x1FFFFC)&(sz-1); const uint32_t end=(t&0x1FFFF8)&(sz-1);
+ uint32_t rem=(end+sz-p)&(sz-1); if(!rem)return;
+ auto fl=[&](uint32_t a,uint32_t n){for(uint32_t o=0;o<n+64;o+=64)g15Clf(reinterpret_cast<volatile uint8_t *>(ring)+(((a&~63U)+o)&(sz-1)));__asm__ volatile("mfence":::"memory");};
+ fl(p,rem); const uint32_t p0=p, rem0=rem;
+ ++g15V8C[0];
+ while(rem) {
+  const uint32_t d=ring[p/4], ty=d>>29; uint32_t len=0, op=0xFF; bool keep=false;
+  if(ty==0){op=(d>>23)&0x3F;len=op<0x10?1:(d&0xFF)+2;}
+  else if(ty==2 || ty==3)len=(d&0xFF)+2;
+  else {++g15E7[18];break;}
+  if(len*4>rem){++g15E7[18];break;}
+  if(ty==0)keep=op==0x00 || op==0x02 || op==0x20 || op==0x24 || op==0x26 ||
+   (op==0x1C && len>=4 && g15V8SerKeep(e,(ring[((p+8)&(sz-1))/4]|(static_cast<uint64_t>(ring[((p+12)&(sz-1))/4]&0xFFFF)<<32))&~3ULL,
+    ring[((p+4)&(sz-1))/4]));
+  else if(ty==3)keep=(d&0xFFFF0000U)==0x7A000000U;   // PIPE_CONTROL (post-sync = stamp; os flushes nao fazem mal)
+  if(!keep){for(uint32_t k=0;k<len;++k)ring[((p+4*k)&(sz-1))/4]=0; g15V8C[1]+=len;}
+  p=(p+4*len)&(sz-1); rem-=4*len;
+ }
+ fl(p0,rem0);
+}
 // Desregistro (free/PreFree) com trabalho pendente: conclui os stamps do proprio contexto (o equivalente a sinalizar as
 // fences do processo morto). Sob g15E4Lock, depois do DEREGISTER.
 static void g15E8DropStamp(G15E4Ctx *e) {
@@ -5996,6 +6065,16 @@ static bool g15E8IsBanned(const G15E4Ctx *e) {
 }
 // Sob g15E4Lock: tira do GuC, descarta o trabalho (head = tail) e conclui o stamp do canal.
 static void g15E8Discard(G15E4Ctx *e) {
+ if(g15V8() && e->cpu && g15E7Alive(e)) {
+  if(e->st==3 && !g15E7Dead) {
+   g15E4Want(0x1002,e->id,0); const uint32_t q[3] {0x1001,e->id,0}; g15E4Send(q,3); g15E4Wait(0x1002,e->id); g15E4Want(0,0);
+   e->st=1;
+  }
+  g15E7Flush(e->cpu+0x1000/4,0x40);
+  g15V8Skip(e,e->cpu[0x1014/4],e->cpu[0x101C/4]); ++g15V8C[6];
+  if(e->st==1 && !g15E7Dead && g15E8Pending(e))g15E7Enable(e);   // st 5 (fora do GuC): quem chamou registra
+  return;
+ }
  if(e->st==3 && !g15E7Dead) {
   g15E4Want(0x1002,e->id,0); const uint32_t q[3] {0x1001,e->id,0}; g15E4Send(q,3); g15E4Wait(0x1002,e->id); g15E4Want(0,0);
   e->st=1;
@@ -6302,9 +6381,11 @@ static bool g15E7Full() {
    const bool g=g15E7G[i]&1, run=g15E7G[i]&2; const int eng=(g15E7G[i]>>2)&3;
    g15E7Flush(e.cpu+0x1000/4,0x40);
    if(!g15E7Alive(&e)){g15E7Fix(&e,0,false);continue;}   // v4: contexto morrendo nao volta ao GuC (trabalho descartado)
-   if(g15E8IsBanned(&e)){g15E8Discard(&e);continue;}       // etapa 8: tarefa banida nao volta (st 5: nada vai ao GuC)
+   const bool ban=g15E8IsBanned(&e);
+   if(ban && !g15V8()){g15E8Discard(&e);continue;}       // etapa 8: tarefa banida nao volta (st 5: nada vai ao GuC)
    const uint32_t h=run?head[eng]:e.cpu[0x1014/4];
    if(g || run)g15E7Fix(&e,h,g);
+   if(ban){g15V8Skip(&e,h,e.cpu[0x101C/4]);++g15V8C[7];}   // v8: banido volta como NOP + stamps
    if((h&0x1FFFFC)==(e.cpu[0x101C/4]&0x1FFFF8))continue;   // sem trabalho: registra no proximo envio
    const uint32_t reg[12] {0x4502,1,e.id,e.cls,1,0,0,0,0,0,e.d0,0};
    g15E4Send(reg,12);
@@ -6329,7 +6410,8 @@ static void g15E8Resync() {
  for(uint32_t i=0;i<g15E4TabN;++i) {
   auto &e=g15E4Tab[i]; if(!e.st)continue;
   e.st=5; e.sh=1; if(!e.cpu || !g15E7Alive(&e) || g15E7Dead)continue;
-  if(g15E8IsBanned(&e)){g15E8Discard(&e);continue;}
+  if(g15E8IsBanned(&e)){if(!g15V8()){g15E8Discard(&e);continue;} g15E7Flush(e.cpu+0x1000/4,0x40);
+   g15V8Skip(&e,e.cpu[0x1014/4],e.cpu[0x101C/4]);++g15V8C[7];}
   if(!g15E8Pending(&e))continue;
   const uint32_t reg[12] {0x4502,1,e.id,e.cls,1,0,0,0,0,0,e.d0,0};
   g15E4Send(reg,12);
@@ -6356,7 +6438,7 @@ static void g15E8OnWake() {
  // v4: 3 s depois (a Apple pode recarregar o GuC depois deste ponto), o g15E7Fire confere o READY; sem ele, recuperacao
  // completa (recarga nossa + re-registro)
  if(!g15E7HangPanic() && !checkKernelArgument("-wex-g15-guc70-noresync")){g15E8WakeCheck=1;g15E7Kick(3000,0);}
- IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70E8",g15E8,sizeof(g15E8));
+ IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70E8",g15E8,sizeof(g15E8));IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70V8",g15V8C,sizeof(g15V8C));
 }
 static mach_vm_address_t g15G70OrgWill {}, g15G70OrgWake {};
 static uint64_t g15G70WillSleep(void *acc) {
@@ -6475,7 +6557,7 @@ static void g15E7Fire(thread_call_param_t,thread_call_param_t) {
  IOLockUnlock(g15E4Lock);
  g15E8Signal();   // etapa 8: stamps concluidos (desregistro, banimento) avisados a Apple, fora da trava
  IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70E7",g15E7,sizeof(g15E7));
- IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70E8",g15E8,sizeof(g15E8));
+ IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70E8",g15E8,sizeof(g15E8));IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70V8",g15V8C,sizeof(g15V8C));
 }
 
 // G15 (28/11, v13): IGHardwareGuC::setupAdditionalDataStructs monta o ADS do GuC com gt_system_info em ADS+0x80
