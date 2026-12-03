@@ -5073,6 +5073,7 @@ SYSCTL_PROC(_debug,OID_AUTO,g15g70synsw_info,CTLTYPE_STRING|CTLFLAG_RD|CTLFLAG_L
 // 4096 envios (perdas contadas); tambem vai no regset do ADS (o GuC devolve depois de reset de motor).
 // -wex-g15-guc70-nopsmi desliga. debug.g15g70psmi_info = on/aplicado/conferido/perdido/ultimo valor lido.
 static int g15PsmiOn=-1; static bool g15PsmiOk {}; static uint32_t g15PsmiN[5] {};
+static uint32_t g15Mocs[112] {}; static uint32_t g15MocsN {}; static bool g15MocsPub {};   // v8h18
 static void g15PsmiApply(bool check) {
  if(g15PsmiOn<0)g15PsmiOn=checkKernelArgument("-wex-g15-guc70-nopsmi")?0:1;
  auto m=g15HangMmio; if(!g15PsmiOn || !m)return;
@@ -5084,6 +5085,14 @@ static void g15PsmiApply(bool check) {
  if(check){++g15PsmiN[1]; if((v&0x1080)!=0x1080)++g15PsmiN[2];}
  if((v&0x1080)!=0x1080){w(0x2050,0x10801080U); v=r(0x2050); ++g15PsmiN[0];}
  g15PsmiN[3]=v; g15PsmiN[4]=r(0xD84);
+ if(!g15MocsN){   // v8h18: tabela de MOCS da Apple e o que o CS usa nos proprios acessos (diagnostico, so leitura)
+  for(int i=0;i<64;++i)g15Mocs[i]=r(0x4000+4*i);          // GEN12_GLOBAL_MOCS 0..63
+  for(int i=0;i<32;++i)g15Mocs[64+i]=r(0xB020+4*i);       // LNCFCMOCS 0..31 (2 entradas L3 por registrador)
+  static const uint32_t eb[4] {0x2000,0x22000,0x1C0000,0x1C8000};
+  for(int i=0;i<4;++i){g15Mocs[96+i]=r(eb[i]+0xC4);g15Mocs[100+i]=r(eb[i]+0x98);g15Mocs[104+i]=r(eb[i]+0x29C);}  // CMD_CCTL, HWSTAM, RING_MODE
+  g15Mocs[108]=r(0x4030); g15Mocs[109]=r(0xD84); g15Mocs[110]=r(0x2050); g15Mocs[111]=r(0x9800);
+  g15MocsN=1;
+ }
  w(0xA278,0x00400000);
  g15PsmiOk=(v&0x1080)==0x1080;
 }
@@ -5112,6 +5121,7 @@ static void g15PsmiImg(volatile uint32_t *lrc) {
 }
 static int g15PsmiSysctl SYSCTL_HANDLER_ARGS {
  (void)arg1;(void)arg2;
+ if(g15MocsN && !g15MocsPub){g15MocsPub=true;IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70Mocs",g15Mocs,sizeof(g15Mocs));}   // v8h18
  char t[192];
  snprintf(t,sizeof(t),"on %d | aplicado %u | conferido %u | perdido %u | 0x2050 %08x | ack %08x | img %u/%u/%u ult %08x",
   g15PsmiOn,g15PsmiN[0],g15PsmiN[1],g15PsmiN[2],g15PsmiN[3],g15PsmiN[4],g15PsmiI[0],g15PsmiI[1],g15PsmiI[2],g15PsmiI[3]);
@@ -7031,7 +7041,8 @@ static void g15GgttCopy(uint32_t ga,uint32_t *out,uint32_t *h) {
  h[3]=off<<16;
  mp->release(); md->release();
 } static uint32_t g15HrC[2][4][128] {};   // v8h10
-static uint32_t g15HrR[2][4][64] {};   // v8h16: anel inteiro (no motor: 0x100 antes do head; pendente: a partir do head)
+static uint32_t g15HrR[2][4][64] {};
+static uint32_t g15HrT[2][9] {};   // v8h18: 0 senha t0, 1 senha t1, 2 estado, 3 EXECLIST t1, 4 ACTHD t1, 5 HEAD t1, 6 EXECLIST t0, 7 ACTHD t0, 8 HEAD t0   // v8h16: anel inteiro (no motor: 0x100 antes do head; pendente: a partir do head)
 template<class R> static void g15HrSnap(R r,const uint32_t *ccid) {
  uint32_t *s=g15Hr[g15HrN?1:0]; bzero(s,64*4); ++g15HrN;
  uint64_t now=0; absolutetime_to_nanoseconds(mach_absolute_time(),&now);
@@ -7081,6 +7092,12 @@ template<class R> static void g15HrSnap(R r,const uint32_t *ccid) {
  uint32_t pc=0;
  for(int j=24;j+1<104 && !pc;++j)if(c[0][j]==0x21C0)pc=c[0][j+1]&~0xFFFU;
  g15GgttCopy(pc,g15HrB[bi][1],g15HrBh[bi][1]);
+ {   // v8h18: senha da Apple (GGTT 0x40001000) e o RCS, duas vezes com 200 ms entre elas: anda ou nao anda
+  uint32_t tb[64],th[4]; auto &T=g15HrT[bi];
+  g15GgttCopy(0x40001000,tb,th); T[0]=tb[0]; T[2]=th[3]&0xFFFF; T[6]=r(0x2234); T[7]=r(0x2074); T[8]=r(0x2034);
+  IOSleep(200);
+  g15GgttCopy(0x40001000,tb,th); T[1]=tb[0]; T[3]=r(0x2234); T[4]=r(0x2074); T[5]=r(0x2034);
+ }
 }
 struct G15E7Snap {uint32_t off,val;bool masked;};
 static G15E7Snap g15E7Snaps[320] {};
@@ -7375,6 +7392,7 @@ static void g15E7Fire(thread_call_param_t,thread_call_param_t) {
  if(g15HrN)IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70HangRegs",g15Hr,sizeof(g15Hr));   // v8h9
  if(g15HrN)IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70HangCtx",g15HrC,sizeof(g15HrC));   // v8h10
  if(g15HrN)IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70HangRing",g15HrR,sizeof(g15HrR));   // v8h16
+ if(g15HrN)IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70HangTicket",g15HrT,sizeof(g15HrT));   // v8h18
  if(g15HrWN)IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70HangWait",g15HrW,sizeof(g15HrW));   // v8h13
  if(g15HrN){IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70HangBb",g15HrB,sizeof(g15HrB));IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70HangBbH",g15HrBh,sizeof(g15HrBh));}   // v8h12
  IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70E7",g15E7,sizeof(g15E7));
