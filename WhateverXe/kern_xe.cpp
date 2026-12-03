@@ -16032,9 +16032,13 @@ bool XE::processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_add
 			const uint8_t objectSelectorFind[] {0xC7,0x80,0xE0,0x20,0,0,0,0x40,0,0x40};
 			const uint8_t objectSelectorReplace[] {0xC7,0x80,0xE0,0x20,0,0,0,0,0,0x40};
 			auto selectorSite=reinterpret_cast<uint8_t *>(address+0x25189);
+			// G15 GuC 70 v8h23 (03/12): no modo GuC volta a preempcao por objeto da Apple (20EC[0]=1, 2580[0]=1, 20E0[14]
+			// por contexto); o FF DOP (20EC[1]) e o FF_MODE2 da WEX continuam. -wex-g15-guc70-wexobj volta ao da WEX.
+			const bool g15AppleObj=checkKernelArgument("-wex-g15-guc70") && !checkKernelArgument("-wex-g15-guc70-wexobj");
+			IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70AppleObjPreempt",g15AppleObj);
 			bool selectorOK=objectPreemptOK && !memcmp(selectorSite,objectSelectorFind,sizeof(objectSelectorFind));
 			patcher.clearError();
-			if(selectorOK) {
+			if(selectorOK && !g15AppleObj) {
 				KernelPatcher::LookupPatch patch {currentGraphics,objectSelectorFind,objectSelectorReplace,sizeof(objectSelectorFind),1};
 				patcher.applyLookupPatch(&patch,selectorSite,sizeof(objectSelectorFind)+1);
 				selectorOK=patcher.getError()==KernelPatcher::Error::NoError && !memcmp(selectorSite,objectSelectorReplace,sizeof(objectSelectorReplace));
@@ -16044,7 +16048,8 @@ bool XE::processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_add
 			// to r135's10000 before it also feeds2580. Do not alter compute mode.
 			// The replaced MMIO read was overwritten by the following MOV immediate.
 			const uint8_t ffDopFind[] {0x8B,0x90,0xEC,0x20,0,0,0xBA,0,0,1,0,0x89,0x90,0xEC,0x20,0,0};
-			const uint8_t ffDopReplace[] {0xBA,2,0,3,0,0x89,0x90,0xEC,0x20,0,0,0xBA,0,0,1,0,0x90};
+			uint8_t ffDopReplace[] {0xBA,2,0,3,0,0x89,0x90,0xEC,0x20,0,0,0xBA,0,0,1,0,0x90};
+			if(g15AppleObj){ffDopReplace[1]=3;ffDopReplace[12]=1;} // v8h23: 20EC=0x00030003, 2580 com 0x00010001 (bit0 da Apple)
 			auto ffDopSite=reinterpret_cast<uint8_t *>(address+0x25166);
 			bool ffDopOK=selectorOK && !memcmp(ffDopSite,ffDopFind,sizeof(ffDopFind));
 			patcher.clearError();
@@ -16781,7 +16786,11 @@ bool XE::processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_add
               {semSpace,tglSemaphoreSpace},
               {semCommand,tglSemaphoreCommand,tglOrigSemaphoreCommand}
              };
-             semaphoreTLBOK=patcher.routeMultiple(index,routes,arrsize(routes),address,size);
+             // G15 GuC 70 v8h23 (03/12): no modo GuC o SEMAPHORE_WAIT da senha fica nativo (sem a reserva extra de TLB);
+             // o TLB do BCS/video com o pre-parser (como o Linux) continua. -wex-g15-guc70-wexsem volta a rota.
+             const bool g15NativeSem=checkKernelArgument("-wex-g15-guc70") && !checkKernelArgument("-wex-g15-guc70-wexsem");
+             IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70NativeSemaphore",g15NativeSem);
+             semaphoreTLBOK=patcher.routeMultiple(index,routes,g15NativeSem?2:arrsize(routes),address,size);
             }
             patcher.clearError();
             IORegistryEntry::getRegistryRoot()->setProperty("TGLSemaphoreTLBReady",semaphoreTLBOK);
