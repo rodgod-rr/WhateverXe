@@ -5087,11 +5087,34 @@ static void g15PsmiApply(bool check) {
  w(0xA278,0x00400000);
  g15PsmiOk=(v&0x1080)==0x1080;
 }
+// Imagem do contexto: o PRM TGL vol. 8 lista RC_PSMI_CONTROL (0x50) no estado salvo do CS; se a imagem da Apple tiver o par
+// LRI 0x2050, o motor restaura o valor dela a cada troca e a escrita MMIO se perde. Procura nos 1o 256 dw do estado de
+// registradores e liga os bits (valor mascarado). g15PsmiI = 0 imagens vistas, 1 com 0x2050, 2 corrigidas, 3 ultimo valor.
+static uint32_t g15PsmiI[4] {};
+static void g15PsmiImg(volatile uint32_t *lrc) {
+ if(g15PsmiOn<0)g15PsmiOn=checkKernelArgument("-wex-g15-guc70-nopsmi")?0:1;
+ if(!g15PsmiOn || !lrc)return;
+ ++g15PsmiI[0];
+ volatile uint32_t *rs=lrc+0x1000/4;
+ g15E7Flush(rs,256*4);
+ for(uint32_t i=0;i<256;) {
+  const uint32_t h=rs[i];
+  if((h>>23)==0x22 && !(h>>29)) {
+   const uint32_t n=((h&0xFF)+1)/2;
+   for(uint32_t k=0;k<n && i+2+2*k<256;++k) {
+    if((rs[i+1+2*k]&0x7FFFFC)!=0x2050)continue;
+    ++g15PsmiI[1]; volatile uint32_t &v=rs[i+2+2*k]; const uint32_t o=v; g15PsmiI[3]=o;
+    if((o&0x1080)!=0x1080){v=o|0x10801080U; g15Clf(&v); __asm__ volatile("mfence":::"memory"); ++g15PsmiI[2];}
+   }
+   i+=1+2*n;
+  } else ++i;
+ }
+}
 static int g15PsmiSysctl SYSCTL_HANDLER_ARGS {
  (void)arg1;(void)arg2;
- char t[128];
- snprintf(t,sizeof(t),"on %d | aplicado %u | conferido %u | perdido %u | 0x2050 %08x | ack %08x",g15PsmiOn,g15PsmiN[0],
-  g15PsmiN[1],g15PsmiN[2],g15PsmiN[3],g15PsmiN[4]);
+ char t[192];
+ snprintf(t,sizeof(t),"on %d | aplicado %u | conferido %u | perdido %u | 0x2050 %08x | ack %08x | img %u/%u/%u ult %08x",
+  g15PsmiOn,g15PsmiN[0],g15PsmiN[1],g15PsmiN[2],g15PsmiN[3],g15PsmiN[4],g15PsmiI[0],g15PsmiI[1],g15PsmiI[2],g15PsmiI[3]);
  return sysctl_handle_string(oidp,t,0,req);
 }
 SYSCTL_PROC(_debug,OID_AUTO,g15g70psmi_info,CTLTYPE_STRING|CTLFLAG_RD|CTLFLAG_LOCKED,nullptr,0,g15PsmiSysctl,"A","");
@@ -5117,6 +5140,7 @@ static uint64_t g15E4Submit(void *,uint32_t uk,const uint32_t *desc,uint32_t cs,
   e=id?g15E4Insert(key):nullptr;
   if(!e)g15E4Panic("sem id/tabela cheia",id,s[7],d0);
   e->lrc=d0>>12; e->id=id; e->cls=static_cast<uint8_t>(gc); e->st=5;
+  if(gc==0)g15PsmiImg(lrc);   // v8h17
   ++s[1]; if(++s[7]>s[8])s[8]=s[7];
  }
  s[12]=e->id; g15E4LastHc=key; g15E4LastLrc=lrc; e->cpu=lrc; e->d0=d0;
