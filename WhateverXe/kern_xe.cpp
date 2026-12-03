@@ -438,6 +438,7 @@ uint32_t tglCPSCounts[17] {}; // attempts, failures, GGTT, pointer, RCS, samples
 // G15 GuC 70 (etapa 6): modo 70 ligado e estado da etapa 6 (regset, 0x20E0, politica global), usados no batch abaixo.
 static bool g15Guc70On {};
 static bool g15NoCtxBB {}; // v8h20
+static bool g15CtxBBVazio {}; // v8h21
 static uint32_t g15E6[12] {};
 // G15 (21/11): workarounds de contexto no batch acima. g15CtxWaStat = {pares no LRI, amostras com o ponteiro do batch no
 // contexto residente, dessas com 0xE18C b15 ligado, ultimo 0xE18C, ultimo 0x7018, ultimo 0x7300, amostras sem o ponteiro}.
@@ -460,7 +461,10 @@ static bool tglCPSPrepare(void *owner) {
  if(slot)return true;
  // G15 GuC 70 v8h20 (03/12): no modo GuC sem batch por contexto (BB_PER_CTX_PTR). O slot fica nulo e o codigo nativo
  // (0x7C21D) pula a escrita do 0x104C; nenhuma restauracao executa LRI extra. -wex-g15-guc70-ctxbb volta ao batch.
- if(g15Guc70On && !checkKernelArgument("-wex-g15-guc70-ctxbb")){g15NoCtxBB=true;return true;}
+ // v8h21 (03/12): padrao no GuC = batch por contexto VAZIO (so MI_BATCH_BUFFER_END): mecanismo ligado, sem os LRI.
+ // -wex-g15-guc70-nobb = v8h20 (sem batch); -wex-g15-guc70-ctxbb = batch completo.
+ const bool g15BBEmpty=g15Guc70On && !checkKernelArgument("-wex-g15-guc70-ctxbb") && !checkKernelArgument("-wex-g15-guc70-nobb");
+ if(g15Guc70On && checkKernelArgument("-wex-g15-guc70-nobb")){g15NoCtxBB=true;return true;}
  auto task=*reinterpret_cast<uint8_t **>(o+0x150);
  auto manager=*reinterpret_cast<uint8_t **>(o+0x1260);
  if(!task || !manager || *reinterpret_cast<void **>(task+0x10)!=owner)return fail();
@@ -507,6 +511,7 @@ static bool tglCPSPrepare(void *owner) {
  }
  batch[1]=0x11000000|(nb-3); // MI_LOAD_REGISTER_IMM: comprimento = 2*pares-1
  batch[nb++]=0x05000000;     // MI_BATCH_BUFFER_END
+ if(g15BBEmpty){batch[0]=0x05000000;batch[1]=batch[2]=0;nb=3;g15CtxBBVazio=true;} // v8h21: so o BB_END (pares = 0)
  __atomic_store_n(&g15CtxWaPairs,(nb-3)/2,__ATOMIC_RELAXED);
  bzero(cpu,extent);memcpy(cpu,batch,nb*4);
  if(tglContextCacheEnabled)TGLContextCache::batch(cpu);
@@ -5141,10 +5146,10 @@ static int g15PsmiSysctl SYSCTL_HANDLER_ARGS {
  if(g15MocsN && !g15MocsPub){g15MocsPub=true;IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70Mocs",g15Mocs,sizeof(g15Mocs));}   // v8h18
  char t[320];
  snprintf(t,sizeof(t),"on %d | aplicado %u | conferido %u | perdido %u | 0x2050 %08x | ack %08x | img %u/%u/%u ult %08x"
-  " | eng %d x%u mode %x/%x/%x/%x hwstam %x/%x/%x/%x | semctxbb %d ptr %08x",
+  " | eng %d x%u mode %x/%x/%x/%x hwstam %x/%x/%x/%x | semctxbb %d vazio %d ptr %08x",
   g15PsmiOn,g15PsmiN[0],g15PsmiN[1],g15PsmiN[2],g15PsmiN[3],g15PsmiN[4],g15PsmiI[0],g15PsmiI[1],g15PsmiI[2],g15PsmiI[3],
   g15EngOn,g15EngRb[8],g15EngRb[0],g15EngRb[1],g15EngRb[2],g15EngRb[3],g15EngRb[4],g15EngRb[5],g15EngRb[6],g15EngRb[7],
-  (int)g15NoCtxBB,__atomic_load_n(&tglCPSCounts[3],__ATOMIC_RELAXED));
+  (int)g15NoCtxBB,(int)g15CtxBBVazio,__atomic_load_n(&tglCPSCounts[3],__ATOMIC_RELAXED));
  return sysctl_handle_string(oidp,t,0,req);
 }
 SYSCTL_PROC(_debug,OID_AUTO,g15g70psmi_info,CTLTYPE_STRING|CTLFLAG_RD|CTLFLAG_LOCKED,nullptr,0,g15PsmiSysctl,"A","");
