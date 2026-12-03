@@ -439,6 +439,7 @@ uint32_t tglCPSCounts[17] {}; // attempts, failures, GGTT, pointer, RCS, samples
 static bool g15Guc70On {};
 static bool g15NoCtxBB {}; // v8h20
 static bool g15CtxBBVazio {}; // v8h21
+static bool g15Cs2580 {}; // v8h22
 static uint32_t g15E6[12] {};
 // G15 (21/11): workarounds de contexto no batch acima. g15CtxWaStat = {pares no LRI, amostras com o ponteiro do batch no
 // contexto residente, dessas com 0xE18C b15 ligado, ultimo 0xE18C, ultimo 0x7018, ultimo 0x7300, amostras sem o ponteiro}.
@@ -463,7 +464,8 @@ static bool tglCPSPrepare(void *owner) {
  // (0x7C21D) pula a escrita do 0x104C; nenhuma restauracao executa LRI extra. -wex-g15-guc70-ctxbb volta ao batch.
  // v8h21 (03/12): padrao no GuC = batch por contexto VAZIO (so MI_BATCH_BUFFER_END): mecanismo ligado, sem os LRI.
  // -wex-g15-guc70-nobb = v8h20 (sem batch); -wex-g15-guc70-ctxbb = batch completo.
- const bool g15BBEmpty=g15Guc70On && !checkKernelArgument("-wex-g15-guc70-ctxbb") && !checkKernelArgument("-wex-g15-guc70-nobb");
+ // v8h22: o batch volta COMPLETO por padrao (o conteudo nao era a causa); o vazio do v8h21 fica com -wex-g15-guc70-bbvazio.
+ const bool g15BBEmpty=g15Guc70On && checkKernelArgument("-wex-g15-guc70-bbvazio");
  if(g15Guc70On && checkKernelArgument("-wex-g15-guc70-nobb")){g15NoCtxBB=true;return true;}
  auto task=*reinterpret_cast<uint8_t **>(o+0x150);
  auto manager=*reinterpret_cast<uint8_t **>(o+0x1260);
@@ -502,6 +504,10 @@ static bool tglCPSPrepare(void *owner) {
  // perde, entao vai no batch. So no modo GuC 70 (com o GuC fatiando o tempo a granularidade por contexto conta).
  // -wex-g15-guc70-noffsc tira.
  if(g15Guc70On && !checkKernelArgument("-wex-g15-guc70-noffsc")){batch[nb++]=0x20E0;batch[nb++]=0x40004000;g15E6[7]=1;}
+ // G15 GuC 70 v8h22 (03/12): CS_CHICKEN1 0x2580, nivel de preempcao GPGPU = THREAD GROUP (campo mascarado bits 2:1 = 01),
+ // como o i915 gen12_ctx_workarounds_init (WaDisableGPGPUMidThreadPreemption:gen12) e o Xe (GRAPHICS 1200-1210). Com 0x20E0[14]
+ // o nivel vem do contexto; o compute roda no RCS (CCS desligado) e o GuC preempta. -wex-g15-guc70-no2580 tira.
+ if(g15Guc70On && !checkKernelArgument("-wex-g15-guc70-no2580")){batch[nb++]=0x2580;batch[nb++]=0x00060002;g15Cs2580=true;}
  if(!checkKernelArgument("-wex-g15-ctxwa-off")) {
   batch[nb++]=0xE18C;batch[nb++]=0x80008000;
   if(!checkKernelArgument("-wex-g15-ctxwa-e18c")) {
@@ -5085,6 +5091,7 @@ SYSCTL_PROC(_debug,OID_AUTO,g15g70synsw_info,CTLTYPE_STRING|CTLFLAG_RD|CTLFLAG_L
 static int g15PsmiOn=-1; static bool g15PsmiOk {}; static uint32_t g15PsmiN[5] {};
 static uint32_t g15Mocs[112] {}; static uint32_t g15MocsN {}; static bool g15MocsPub {};   // v8h18
 static int g15EngOn=-1; static uint32_t g15EngRb[9] {};   // v8h19: 0-3 RING_MODE lido, 4-7 HWSTAM lido (RCS BCS VCS VECS), 8 aplicacoes
+static int g15GsyOn=-1; static uint32_t g15GsyG[3] {};   // v8h22
 static void g15PsmiApply(bool check) {
  if(g15PsmiOn<0)g15PsmiOn=checkKernelArgument("-wex-g15-guc70-nopsmi")?0:1;
  auto m=g15HangMmio; if(!g15PsmiOn || !m)return;
@@ -5103,6 +5110,18 @@ static void g15PsmiApply(bool check) {
   }
   ++g15EngRb[8]; g15MocsN=0; g15MocsPub=false;   // refaz a foto com os valores novos
  }
+ // v8h22 (03/12): PRM TGL vol14 "Multicontext preemption tests hang with sampler, sc & hdc not done": Disable GSYNC
+ // (0xB0A0 bit 2, kern_tgl_gsync.hpp). O -wex-g15-gsync so agia no envio do modo host; aqui vale no GuC 70 (cada carga do GuC,
+ // depois do GDRST e conferido a cada 4096 envios). -wex-g15-guc70-nogsync tira. g15GsyG = aplicado, perdido, ultimo valor.
+ if(g15GsyOn<0)g15GsyOn=checkKernelArgument("-wex-g15-guc70-nogsync")?0:1;
+ if(g15GsyOn) {
+  uint32_t g=r(0xB0A0);
+  if(!(g&4)) {
+   if(check)++g15GsyG[1];
+   if(!(g&0xFF800001U)){w(0xB0A0,g|4);g=r(0xB0A0);++g15GsyG[0];}
+  }
+  g15GsyG[2]=g;
+ }
  uint32_t v=r(0x2050);
  if(check){++g15PsmiN[1]; if((v&0x1080)!=0x1080)++g15PsmiN[2];}
  if((v&0x1080)!=0x1080){w(0x2050,0x10801080U); v=r(0x2050); ++g15PsmiN[0];}
@@ -5116,7 +5135,7 @@ static void g15PsmiApply(bool check) {
   g15MocsN=1;
  }
  for(auto f:fwr)w(f,0x00400000);
- g15PsmiOk=(v&0x1080)==0x1080;
+ g15PsmiOk=(v&0x1080)==0x1080 && (!g15GsyOn || (g15GsyG[2]&4));
 }
 // Imagem do contexto: o PRM TGL vol. 8 lista RC_PSMI_CONTROL (0x50) no estado salvo do CS; se a imagem da Apple tiver o par
 // LRI 0x2050, o motor restaura o valor dela a cada troca e a escrita MMIO se perde. Procura nos 1o 256 dw do estado de
@@ -5144,12 +5163,12 @@ static void g15PsmiImg(volatile uint32_t *lrc) {
 static int g15PsmiSysctl SYSCTL_HANDLER_ARGS {
  (void)arg1;(void)arg2;
  if(g15MocsN && !g15MocsPub){g15MocsPub=true;IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70Mocs",g15Mocs,sizeof(g15Mocs));}   // v8h18
- char t[320];
+ char t[448];
  snprintf(t,sizeof(t),"on %d | aplicado %u | conferido %u | perdido %u | 0x2050 %08x | ack %08x | img %u/%u/%u ult %08x"
-  " | eng %d x%u mode %x/%x/%x/%x hwstam %x/%x/%x/%x | semctxbb %d vazio %d ptr %08x",
+  " | eng %d x%u mode %x/%x/%x/%x hwstam %x/%x/%x/%x | semctxbb %d vazio %d ptr %08x | 2580 %d | gsync %d x%u/%u %08x",
   g15PsmiOn,g15PsmiN[0],g15PsmiN[1],g15PsmiN[2],g15PsmiN[3],g15PsmiN[4],g15PsmiI[0],g15PsmiI[1],g15PsmiI[2],g15PsmiI[3],
   g15EngOn,g15EngRb[8],g15EngRb[0],g15EngRb[1],g15EngRb[2],g15EngRb[3],g15EngRb[4],g15EngRb[5],g15EngRb[6],g15EngRb[7],
-  (int)g15NoCtxBB,(int)g15CtxBBVazio,__atomic_load_n(&tglCPSCounts[3],__ATOMIC_RELAXED));
+  (int)g15NoCtxBB,(int)g15CtxBBVazio,__atomic_load_n(&tglCPSCounts[3],__ATOMIC_RELAXED),(int)g15Cs2580,g15GsyOn,g15GsyG[0],g15GsyG[1],g15GsyG[2]);
  return sysctl_handle_string(oidp,t,0,req);
 }
 SYSCTL_PROC(_debug,OID_AUTO,g15g70psmi_info,CTLTYPE_STRING|CTLFLAG_RD|CTLFLAG_LOCKED,nullptr,0,g15PsmiSysctl,"A","");
@@ -5987,6 +6006,7 @@ static uint32_t g15E6Regset(G15GucMmioReg70 *out,uint32_t base,bool rcs,uint32_t
   add(0x20EC,true,true); add(0xE4F4,true,true); add(0x20A0,false,true); add(0xE18C,true,true);
   add(0xE48C,true,true); add(0x20E0,true,true); add(0xB004,false,true);
   add(0x2050,true,false);                                    // v8h17: RING_PSMI_CTL (Wa_1607297627)
+  if(!checkKernelArgument("-wex-g15-guc70-nogsync"))add(0xB0A0,false,false);   // v8h22: GSYNC desligado sobrevive ao reset do motor
  }
  for(uint32_t i=0;i<12;++i)add(base+0x4D0+4*i,false,false); // RING_FORCE_TO_NONPRIV
  for(uint32_t i=0;i<32;++i)add(0xB020+4*i,false,false);     // GEN9_LNCFCMOCS
