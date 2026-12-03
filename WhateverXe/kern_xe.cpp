@@ -437,7 +437,7 @@ uint32_t tglCPSCounts[17] {}; // attempts, failures, GGTT, pointer, RCS, samples
                            // bit set/unset, last7304, last21C0, ptr match/mismatch
 // G15 GuC 70 (etapa 6): modo 70 ligado e estado da etapa 6 (regset, 0x20E0, politica global), usados no batch abaixo.
 static bool g15Guc70On {};
-static bool g15NoCtxBB {}; // v8h20
+static bool g15NoCtxBB {}; static uint32_t g15V8h30[2] {};   // v8h30: 0x20D8 no batch, ARB enable no batch // v8h20
 static bool g15CtxBBVazio {}; // v8h21
 static bool g15Cs2580 {}; // v8h22
 static uint32_t g15E6[12] {};
@@ -498,7 +498,7 @@ static bool tglCPSPrepare(void *owner) {
  //   HIZ_CHICKEN           0x7018 masked bit 13 (HZ_DEPTH_TEST_LE_GE_OPT_DISABLE) Wa_1806527549
  //   COMMON_SLICE_CHICKEN4 0x7300 masked bit 6  (DISABLE_TDC_LOAD_BALANCING_CALC) Wa_1606376872
  // -wex-g15-ctxwa-off tira os 3; -wex-g15-ctxwa-e18c deixa so o 0xE18C. Leitura: "G15CtxWaLive" e linha G15-ctxwa do hang log.
- uint32_t batch[20] {0,0,0x7304,0x02000200,0x6604,0xE0040000,0xE4F4,0x40004000};unsigned nb=8;
+ uint32_t batch[32] {0,0,0x7304,0x02000200,0x6604,0xE0040000,0xE4F4,0x40004000};unsigned nb=8;
  // G15 GuC 70 etapa 6: FF_SLICE_CS_CHICKEN1 0x20E0 masked bit 14 (GEN9_FFSC_PERCTX_PREEMPT_CTRL,
  // WaEnablePreemptionGranularityControlByUMD, i915 rcs_engine_wa_init Gen9+). Registrador de contexto: a escrita MMIO se
  // perde, entao vai no batch. So no modo GuC 70 (com o GuC fatiando o tempo a granularidade por contexto conta).
@@ -515,7 +515,14 @@ static bool tglCPSPrepare(void *owner) {
    batch[nb++]=0x7300;batch[nb++]=0x00400040;
   }
  }
+ // G15 GuC 70 v8h30 (03/12): Wa_18022495364 (i915 gen12_emit_indirect_ctx_rcs, Gfx 12.0-12.10): GEN12_CS_DEBUG_MODE2
+ // 0x20D8 bit 6 (INSTRUCTION_STATE_CACHE_INVALIDATE) em toda restauracao de contexto. O driver Intel do Windows nesta maquina
+ // deixa 0x20D8 = 0x40; nos tinhamos 0. -wex-g15-guc70-no20d8 tira.
+ if(g15Guc70On && !checkKernelArgument("-wex-g15-guc70-no20d8")){batch[nb++]=0x20D8;batch[nb++]=0x00400040;g15V8h30[0]=1;}
  batch[1]=0x11000000|(nb-3); // MI_LOAD_REGISTER_IMM: comprimento = 2*pares-1
+ // v8h30: MI_ARB_ON_OFF | MI_ARB_ENABLE no fim do batch de restauracao (o xe emite no inicio de todo anel; o EXECLIST_STATUS
+ // das travas mostra Arbitration Enable = 0). -wex-g15-guc70-noarb tira.
+ if(g15Guc70On && !checkKernelArgument("-wex-g15-guc70-noarb")){batch[nb++]=0x04000001;g15V8h30[1]=1;}
  batch[nb++]=0x05000000;     // MI_BATCH_BUFFER_END
  if(g15BBEmpty){batch[0]=0x05000000;batch[1]=batch[2]=0;nb=3;g15CtxBBVazio=true;} // v8h21: so o BB_END (pares = 0)
  __atomic_store_n(&g15CtxWaPairs,(nb-3)/2,__ATOMIC_RELAXED);
@@ -7142,6 +7149,7 @@ template<typename R> static void g15SemWSnap(int i,uint32_t b,uint32_t head,cons
 // CTX_TIMESTAMP; 46 SC_INSTDONE 47/48 SC_INSTDONE_EXTRA/2 49 SAMPLER_INSTDONE 50 ROW_INSTDONE 51 0xCEC4 52 0xCEB8
 // 53 0xCEBC 54 RC_STATE 55 ack forcewake GT; 56/57 RCS id|cls<<16|st<<24, pid; 58/59 BCS; 60 ENGINE_FAILURE vistos
 // 61 G2H vistos 62 ultimo classe<<8|inst. Decodificar com tools/macos-guc70-hangregs.py.
+static uint32_t g15HrX[2][32] {};   // v8h30
 static uint32_t g15Hr[2][64] {}; static uint32_t g15HrN {}; static uint32_t g15HrB[2][2][64] {}, g15HrBh[2][2][4] {};   // v8h12
 // v8h12 (02/12): o motor trava dentro de um batch GGTT (BBSTATE 0, BBADDR 0x40xxxxxx nas 4 fotos), perto do
 // BB_PER_CTX_PTR da imagem (0x402b1005). Copia 64 dw pela GGTT: PTE em BAR0+8 MB + (endereco >> 9), pagina fisica mapeada
@@ -7225,6 +7233,13 @@ template<class R> static void g15HrSnap(R r,const uint32_t *ccid) {
   s[56+2*i]=o.id|(static_cast<uint32_t>(o.cls)<<16)|(static_cast<uint32_t>(o.st)<<24); s[57+2*i]=o.pid; break;
  }
  s[60]=g15E4Ev[4]; s[61]=g15E4Ev[0]; s[62]=g15E7[8];
+ { // v8h30: extras da pesquisa (STATE_ACK_DEBUG, CS_DEBUG_MODE2, CSB ptr/buf, SQ, MSG_IDLE_CS, GAM_DONE, MI_MODE, RING_MODE)
+  uint32_t *x=g15HrX[g15HrN>1?1:0]; bzero(x,32*4);
+  static const uint32_t xo[12] {0x20BC,0x20D8,0x23A0,0x2510,0x2514,0x8000,0xCF68,0x209C,0x229C,0x20EC,0x2234,0x2238};
+  for(int j=0;j<12;++j)x[j]=r(xo[j]);
+  for(int j=0;j<12;++j)x[12+j]=r(0x2370+4*j);
+  x[24]=g15V8h30[0]; x[25]=g15V8h30[1];
+ }
  // v8h10: imagem (LRC) do contexto no RCS e dos contextos RCS ligados com trabalho pendente (quem deveria entrar). Por
  // contexto, 128 u32: 0 id|cls<<16|st<<24|no-motor<<31, 1 pid, 2 lrc, 3 d0, 4 ts, 5 head e 6 tail da imagem, 7 tamanho do
  // anel; 8..23 PPHWSP dw 0..15; 24..103 estado de registradores dw 0..79 (LRI do CONTEXT_CONTROL, anel, BB, PDPs);
@@ -7565,6 +7580,7 @@ static void g15E7Fire(thread_call_param_t,thread_call_param_t) {
  IOLockUnlock(g15E4Lock);
  g15E8Signal();   // etapa 8: stamps concluidos (desregistro, banimento) avisados a Apple, fora da trava
  if(g15HrN)IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70HangRegs",g15Hr,sizeof(g15Hr));   // v8h9
+ if(g15HrN)IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70HangX",g15HrX,sizeof(g15HrX));   // v8h30
  if(g15HrN)IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70HangCtx",g15HrC,sizeof(g15HrC));   // v8h10
  if(g15HrN)IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70HangRing",g15HrR,sizeof(g15HrR));   // v8h16
  if(g15HrN)IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70HangTicket",g15HrT,sizeof(g15HrT));   // v8h18
