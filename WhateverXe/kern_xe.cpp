@@ -5098,6 +5098,7 @@ static void g15PselFix(const G15E4Ctx *e,uint32_t from,uint32_t to) {
   else break;
   if(len*4>rem)break;
   if(ty==0 && op==0x31 && (d&0x100) && !(d&(1U<<22)))afterBb=true;   // BB_START PPGTT de 1o nivel (o batch do app)
+  else if(afterBb && d==0){}   // MI_NOOP de alinhamento entre o BB_START e o SRM (anel: BB_START em 0x84, SRM em 0x94)
   else if(afterBb) {
    if(ty==0 && op==0x24 && len==4) {
     at(0)=0x69041310U; at(1)=0; at(2)=0; at(3)=0;
