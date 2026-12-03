@@ -5110,6 +5110,28 @@ static void g15PselFix(const G15E4Ctx *e,uint32_t from,uint32_t to) {
   pp=(pp+4*len)&(sz-1); rem-=4*len;
  }
 }
+// G15 GuC 70 v8h27 (03/12): coerencia CPU->GPU. A Apple (doador ICL) escreve a imagem do contexto novo e o anel pela CPU;
+// o i915 faz flush explicito da imagem depois de prepara-la (lrc_init_state/__i915_gem_object_flush_map) e o anel e WC.
+// Aqui: no 1o envio de cada contexto, clflush da imagem inteira (LRC) e do anel inteiro; em todo envio, clflush do trecho
+// novo do anel (from..to) antes de o tail ir ao GuC. -wex-g15-guc70-noclf desliga. g15ClfN = imagens, aneis, trechos, bytes/1K.
+static int g15ClfOn=-1; static uint32_t g15ClfN[4] {};
+static void g15ClfCtx(const G15E4Ctx *e,volatile uint32_t *lrc,uint64_t lsz,bool novo,uint32_t from,uint32_t to) {
+ if(g15ClfOn<0)g15ClfOn=checkKernelArgument("-wex-g15-guc70-noclf")?0:1;
+ if(!g15ClfOn)return;
+ uint32_t sz=0; auto rg=g15E7Ring(e,sz);
+ if(novo) {
+  if(lrc && lsz){const uint32_t n=static_cast<uint32_t>(lsz>0x80000?0x80000:lsz); g15E7Flush(lrc,n); ++g15ClfN[0]; g15ClfN[3]+=n>>10;}
+  if(rg && sz && !(sz&(sz-1))){g15E7Flush(rg,sz); ++g15ClfN[1]; g15ClfN[3]+=sz>>10;}
+ }
+ if(rg && sz>=0x1000 && !(sz&(sz-1))) {
+  const uint32_t a=from&(sz-1), b=to&(sz-1); const uint32_t n=(b+sz-a)&(sz-1);
+  if(n){
+   auto base=reinterpret_cast<volatile uint8_t *>(rg);
+   if(a+n<=sz)g15E7Flush(base+a,n); else {g15E7Flush(base+a,sz-a); g15E7Flush(base,n-(sz-a));}
+   ++g15ClfN[2];
+  }
+ }
+}
 static int g15SynSwSysctl SYSCTL_HANDLER_ARGS {
  (void)arg1;(void)arg2;
  if(g15SynSwOn<0)g15SynSwOn=checkKernelArgument("-wex-g15-guc70-synsw-off")?0:1;
@@ -5210,10 +5232,10 @@ static int g15PsmiSysctl SYSCTL_HANDLER_ARGS {
  if(g15MocsN && !g15MocsPub){g15MocsPub=true;IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70Mocs",g15Mocs,sizeof(g15Mocs));}   // v8h18
  char t[512];
  snprintf(t,sizeof(t),"on %d | aplicado %u | conferido %u | perdido %u | 0x2050 %08x | ack %08x | img %u/%u/%u ult %08x"
-  " | eng %d x%u mode %x/%x/%x/%x hwstam %x/%x/%x/%x | semctxbb %d vazio %d ptr %08x | 2580 %d | gsync %d x%u/%u %08x | fr %d n %u | psel %d %u/%u/%u",
+  " | eng %d x%u mode %x/%x/%x/%x hwstam %x/%x/%x/%x | semctxbb %d vazio %d ptr %08x | 2580 %d | gsync %d x%u/%u %08x | fr %d n %u | psel %d %u/%u/%u | clf %d %u/%u/%u %uK",
   g15PsmiOn,g15PsmiN[0],g15PsmiN[1],g15PsmiN[2],g15PsmiN[3],g15PsmiN[4],g15PsmiI[0],g15PsmiI[1],g15PsmiI[2],g15PsmiI[3],
   g15EngOn,g15EngRb[8],g15EngRb[0],g15EngRb[1],g15EngRb[2],g15EngRb[3],g15EngRb[4],g15EngRb[5],g15EngRb[6],g15EngRb[7],
-  (int)g15NoCtxBB,(int)g15CtxBBVazio,__atomic_load_n(&tglCPSCounts[3],__ATOMIC_RELAXED),(int)g15Cs2580,g15GsyOn,g15GsyG[0],g15GsyG[1],g15GsyG[2],g15ForceRestore,g15FrN,g15PselOn,g15PselN[0],g15PselN[1],g15PselN[2]);
+  (int)g15NoCtxBB,(int)g15CtxBBVazio,__atomic_load_n(&tglCPSCounts[3],__ATOMIC_RELAXED),(int)g15Cs2580,g15GsyOn,g15GsyG[0],g15GsyG[1],g15GsyG[2],g15ForceRestore,g15FrN,g15PselOn,g15PselN[0],g15PselN[1],g15PselN[2],g15ClfOn,g15ClfN[0],g15ClfN[1],g15ClfN[2],g15ClfN[3]);
  return sysctl_handle_string(oidp,t,0,req);
 }
 SYSCTL_PROC(_debug,OID_AUTO,g15g70psmi_info,CTLTYPE_STRING|CTLFLAG_RD|CTLFLAG_LOCKED,nullptr,0,g15PsmiSysctl,"A","");
@@ -5241,6 +5263,7 @@ static uint64_t g15E4Submit(void *,uint32_t uk,const uint32_t *desc,uint32_t cs,
   e->lrc=d0>>12; e->id=id; e->cls=static_cast<uint8_t>(gc); e->st=5;
   if(gc==0)g15PsmiImg(lrc);   // v8h17
   ++s[1]; if(++s[7]>s[8])s[8]=s[7];
+  e->cpu=lrc; g15ClfCtx(e,lrc,lsz,true,0,0);   // v8h27: imagem e anel inteiros no 1o envio
  }
  s[12]=e->id; g15E4LastHc=key; g15E4LastLrc=lrc; e->cpu=lrc; e->d0=d0;
  if(g15E4SelfPid) {   // etapa 8: dono do envio (o submit roda na thread do app; 0 = kernel)
@@ -5253,6 +5276,7 @@ static uint64_t g15E4Submit(void *,uint32_t uk,const uint32_t *desc,uint32_t cs,
  const uint32_t v8from=g15V8hEnd(e);   // v8h: retido -> o trecho novo comeca no tail retido
  g15SynSwFix(e,v8from,tail);   // v8h11
  g15PselFix(e,v8from,tail);    // v8h26
+ g15ClfCtx(e,lrc,lsz,false,v8from,tail);   // v8h27: trecho novo do anel
  if(g15SLOn())g15SLSubmit(e,v8from,tail,gc);   // v8d
  // v8h: espera de serializacao ainda nao satisfeita (ou contexto ja retido) -> o trecho fica no host: o tail nao vai a LRC
  // nem ao GuC ate o slot chegar (g15V8hPump). Fora: tarefa banida e GuC parado seguem o caminho antigo.
