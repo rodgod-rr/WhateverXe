@@ -5065,6 +5065,36 @@ static int g15SynSwInfoSysctl SYSCTL_HANDLER_ARGS {
 }
 SYSCTL_PROC(_debug,OID_AUTO,g15g70synsw,CTLTYPE_INT|CTLFLAG_RW|CTLFLAG_LOCKED,nullptr,0,g15SynSwSysctl,"I","");
 SYSCTL_PROC(_debug,OID_AUTO,g15g70synsw_info,CTLTYPE_STRING|CTLFLAG_RD|CTLFLAG_LOCKED,nullptr,0,g15SynSwInfoSysctl,"A","");
+// v8h17 (03/12): Wa_1607030317/Wa_1607186500/Wa_1607297627 (PRM TGL vol. 14: "When Semaphore/Wait for event does not get
+// satisfied, power management logic in CS might decide to Initiate Idle clock gating flows" -> CS trava). O i915 aplica em
+// TGL/RKL/DG1/ADL-S/ADL-P como permanente (rcs_engine_wa_init): RING_PSMI_CTL do RCS (0x2050) com
+// GEN12_WAIT_FOR_EVENT_POWER_DOWN_DISABLE (bit 7) e GEN8_RC_SEMA_IDLE_MSG_DISABLE (bit 12), registrador mascarado. A Apple
+// deixa 0x10. Aplicado com forcewake de render proprio (bit 6) no 1o envio depois de cada carga do GuC e conferido a cada
+// 4096 envios (perdas contadas); tambem vai no regset do ADS (o GuC devolve depois de reset de motor).
+// -wex-g15-guc70-nopsmi desliga. debug.g15g70psmi_info = on/aplicado/conferido/perdido/ultimo valor lido.
+static int g15PsmiOn=-1; static bool g15PsmiOk {}; static uint32_t g15PsmiN[5] {};
+static void g15PsmiApply(bool check) {
+ if(g15PsmiOn<0)g15PsmiOn=checkKernelArgument("-wex-g15-guc70-nopsmi")?0:1;
+ auto m=g15HangMmio; if(!g15PsmiOn || !m)return;
+ auto r=[&](uint32_t a){return *reinterpret_cast<volatile uint32_t *>(m+a);};
+ auto w=[&](uint32_t a,uint32_t v){*reinterpret_cast<volatile uint32_t *>(m+a)=v;};
+ w(0xA278,0x00400040);
+ for(int i=0;i<500 && !(r(0xD84)&0x40);++i)IODelay(10);
+ uint32_t v=r(0x2050);
+ if(check){++g15PsmiN[1]; if((v&0x1080)!=0x1080)++g15PsmiN[2];}
+ if((v&0x1080)!=0x1080){w(0x2050,0x10801080U); v=r(0x2050); ++g15PsmiN[0];}
+ g15PsmiN[3]=v; g15PsmiN[4]=r(0xD84);
+ w(0xA278,0x00400000);
+ g15PsmiOk=(v&0x1080)==0x1080;
+}
+static int g15PsmiSysctl SYSCTL_HANDLER_ARGS {
+ (void)arg1;(void)arg2;
+ char t[128];
+ snprintf(t,sizeof(t),"on %d | aplicado %u | conferido %u | perdido %u | 0x2050 %08x | ack %08x",g15PsmiOn,g15PsmiN[0],
+  g15PsmiN[1],g15PsmiN[2],g15PsmiN[3],g15PsmiN[4]);
+ return sysctl_handle_string(oidp,t,0,req);
+}
+SYSCTL_PROC(_debug,OID_AUTO,g15g70psmi_info,CTLTYPE_STRING|CTLFLAG_RD|CTLFLAG_LOCKED,nullptr,0,g15PsmiSysctl,"A","");
 static uint64_t g15E4Submit(void *,uint32_t uk,const uint32_t *desc,uint32_t cs,uint32_t,uint32_t,uint32_t tail) {
  static const uint32_t cls[6] {0,4,3,1,5,2};
  const uint32_t d0=desc[0], gc=(cs&0xFF)<6?cls[cs&0xFF]:5;
@@ -5077,6 +5107,7 @@ static uint64_t g15E4Submit(void *,uint32_t uk,const uint32_t *desc,uint32_t cs,
   g15E4Panic("LRC sem endereco CPU",d0,static_cast<uint32_t>(reinterpret_cast<uint64_t>(buf)),static_cast<uint32_t>(lsz));
  IOLockLock(g15E4Lock);
  auto &s=g15E4St; ++s[0]; ++g15E3Seen[2];
+ if(!g15PsmiOk || !(s[0]&0xFFF))g15PsmiApply(g15PsmiOk);   // v8h17
  s[9]=d0; s[10]=tail; s[11]=cs; s[19]|=1U<<gc; s[20]=uk; ++g15E8Cls[gc&3];
  const uint64_t key=reinterpret_cast<uint64_t>(hc);
  G15E4Ctx *e=g15E4Find(key);
@@ -5895,6 +5926,7 @@ static uint32_t g15E6Regset(G15GucMmioReg70 *out,uint32_t base,bool rcs,uint32_t
  if(rcs) {
   add(0x20EC,true,true); add(0xE4F4,true,true); add(0x20A0,false,true); add(0xE18C,true,true);
   add(0xE48C,true,true); add(0x20E0,true,true); add(0xB004,false,true);
+  add(0x2050,true,false);                                    // v8h17: RING_PSMI_CTL (Wa_1607297627)
  }
  for(uint32_t i=0;i<12;++i)add(base+0x4D0+4*i,false,false); // RING_FORCE_TO_NONPRIV
  for(uint32_t i=0;i<32;++i)add(0xB020+4*i,false,false);     // GEN9_LNCFCMOCS
@@ -6018,7 +6050,7 @@ static void g15Ads70Build(void *guc,volatile uint8_t *mmio) {
  for(int i=0;i<6;++i){dst[i]=prm[i];rec[10+i]=prm[i];}
  __asm__ volatile("mfence":::"memory");
  if(g15AccelTransferOwn && (*reinterpret_cast<volatile uint32_t *>(accel+0x1190)&0x20))g15AccelTransferOwn(accel,buf,1);
- rec[9]=1;
+ rec[9]=1; g15PsmiOk=false;   // v8h17: reaplica no 1o envio depois desta carga
  // etapa 7: copia do firmware (cabecalho + ucode + RSA) para a recarga depois de um reset
  if(!g15E7FwVa && g15Guc70Fw && g15Guc70Dma && g15Guc70Dma+0x100<=g15Guc70FwLen) {
   if(auto fb=g15SmbWithOptions(*reinterpret_cast<void **>(accel+0x150),al(g15Guc70Dma+0x100),2,0)) {
@@ -8830,7 +8862,7 @@ bool XE::xelpInstallHostRPS(KernelPatcher &patcher,size_t index,mach_vm_address_
     if(ready) {   // G15 #176: governador pela atividade (ligado por padrao)
         char arg[8];
         if(PE_parse_boot_argn("-wex-g15-gtgov-off",arg,sizeof(arg)))g15GtGov=0;
-        sysctl_register_oid(&sysctl__debug_g15gtgov);sysctl_register_oid(&sysctl__debug_g15gtgov_info);sysctl_register_oid(&sysctl__debug_g15g70synsw);sysctl_register_oid(&sysctl__debug_g15g70synsw_info);sysctl_register_oid(&sysctl__debug_g15g70resid_info);
+        sysctl_register_oid(&sysctl__debug_g15gtgov);sysctl_register_oid(&sysctl__debug_g15gtgov_info);sysctl_register_oid(&sysctl__debug_g15g70synsw);sysctl_register_oid(&sysctl__debug_g15g70synsw_info);sysctl_register_oid(&sysctl__debug_g15g70resid_info);sysctl_register_oid(&sysctl__debug_g15g70psmi_info);
     }
     return ready;
 }
