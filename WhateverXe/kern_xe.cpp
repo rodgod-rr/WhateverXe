@@ -6192,7 +6192,10 @@ static void g15Ads70Build(void *guc,volatile uint8_t *mmio) {
  prm[0]=1U|2U|4U|(1U<<4)|(15U<<6)|(0U<<10)|(logG&~0xFFFU);     // LOG: VALID|HALF_FULL|CAPTURE_1M, crash 8K, debug 64K, capture 1M
  prm[1]=(1U<<14)|(1U<<18)|(((g15Guc70Ver>>8)&0xFF)>=7?(1U<<22):0); // WA: PRE_PARSER, POLLCS, TSC_CHECK_ON_RC6 (70.7+)
  if(checkKernelArgument("-wex-g15-gucwa-off"))prm[1]=0;
- prm[2]=0;                                                      // FEATURE: escalonador ligado, sem SLPC
+ // v8h28 (03/12): FEATURE como o Xe (guc_ctl_feature_flags) e o driver Intel do Windows nesta maquina (SOFT_SCRATCH_3 =
+ // 0x0100003E): ENABLE_LITE_RESTORE (bit 4; o Xe liga sempre) e DISABLE_MULTI_QUEUE (bit 24; o Xe liga no GuC < 70.66, o
+ // nosso e 70.49.5). Sem SLPC (governador proprio). -wex-g15-guc70-nolite / -wex-g15-guc70-multiq desligam cada um.
+ prm[2]=(checkKernelArgument("-wex-g15-guc70-nolite")?0U:(1U<<4))|(checkKernelArgument("-wex-g15-guc70-multiq")?0U:(1U<<24));
  prm[3]=0;                                                      // DEBUG: verbosidade baixa, log ligado
  prm[4]=(base>>12)<<1;                                          // ADS
  prm[5]=devid;                                                  // DEVID
