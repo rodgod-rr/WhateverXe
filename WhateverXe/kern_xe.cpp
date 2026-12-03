@@ -5304,6 +5304,12 @@ static uint32_t g15LcSt[16] {};
 struct G15LcArg {uint32_t r8, r9, dlo, d1, n;};
 static G15LcArg g15LcArgs[32] {};
 static uint32_t g15LcHang[1024] {};
+// v8h33: imagens completas (Apple e HW) da 1a e da 10a comparacao: G15LrcFull = 4 x g15LcW dw (A1 B1 A2 B2)
+static uint32_t g15LcFull[4][g15LcW] {}; static uint32_t g15LcFullN {};
+// v8h33: vigia do EIR do RCS (0x20B0) a cada envio do RCS: 1a vez nao nulo -> instante, id, pid, d0, tail, EIR, ESR
+// (G15LrcEir = 0 vezes nao nulo, 1 ms, 2 id, 3 pid, 4 d0, 5 tail, 6 EIR, 7 ESR, 8 envios ate entao, 9 ultimo EIR visto,
+// 10 ms do ultimo, 11 id do ultimo). -wex-g15-guc70-noeir desliga.
+static uint32_t g15LcEir[12] {}; static int g15LcEirOn=-1;
 static int g15LcOn=-1, g15LcUse {};
 static bool g15LcEnabled() {
  if(g15LcOn<0){g15LcOn=checkKernelArgument("-wex-g15-guc70-nolrccap")?0:1; g15LcSt[8]=static_cast<uint32_t>(g15LcOn);}
@@ -5342,6 +5348,36 @@ static void g15LcNew(uint64_t key,volatile uint32_t *lrc,uint32_t id) {
  for(uint32_t i=0;i<g15LcW;++i)sl->a[i]=lrc[0x1000/4+i];
  sl->key=key; sl->head0=lrc[0x1014/4]; sl->id=id; sl->used=++g15LcUse; ++g15LcSt[0];
 }
+// v8h33: o HW do Gen12 salva GFX_AUX_TABLE_BASE (0x4200/0x4204) nos dw 0xC6..0xC9 do estado (onde a Apple poe LRI para o
+// registrador 0x0) e tem NOPs nos dw 0x4B..0x4F (onde a Apple poe LRI(2) 0x4204/0x4200). Aqui a imagem nova fica com o
+// layout do HW: o par vai para 0xC6..0xC9 e 0x4B..0x4F viram MI_NOOP. So se o padrao da Apple bater exatamente.
+// -wex-g15-guc70-noauxfix desliga. g15LcSt[14] = corrigidas, [15] = padrao diferente (nao mexe).
+static int g15AuxOn=-1;
+static void g15AuxFix(volatile uint32_t *lrc) {
+ if(g15AuxOn<0)g15AuxOn=checkKernelArgument("-wex-g15-guc70-noauxfix")?0:1;
+ if(!g15AuxOn)return;
+ volatile uint32_t *x=lrc+0x1000/4;
+ g15E7Flush(x,0x400); __asm__ volatile("mfence":::"memory");
+ const uint32_t h=x[0x4B];
+ if((h>>29)!=0 || ((h>>23)&0x3F)!=0x22 || (h&0xFF)!=3 || x[0x4C]!=0x4204 || x[0x4E]!=0x4200 ||
+    x[0xC6]!=0 || x[0xC7]!=0 || x[0xC8]!=0 || x[0xC9]!=0){++g15LcSt[15];return;}
+ const uint32_t lo=x[0x4F], hi=x[0x4D];
+ x[0xC6]=0x4200; x[0xC7]=lo; x[0xC8]=0x4204; x[0xC9]=hi;
+ for(uint32_t i=0x4B;i<=0x4F;++i)x[i]=0;
+ __asm__ volatile("mfence":::"memory"); g15E7Flush(x,0x400); __asm__ volatile("mfence":::"memory");
+ ++g15LcSt[14];
+}
+static void g15EirCheck(uint32_t id,uint32_t pid,uint32_t d0,uint32_t tail) {
+ if(g15LcEirOn<0)g15LcEirOn=checkKernelArgument("-wex-g15-guc70-noeir")?0:1;
+ if(!g15LcEirOn || !g15Psr.ctl || !g15Psr.rd)return;
+ const uint32_t v=g15PsrR(0x20B0);
+ if(!v || v==0xFFFFFFFFU)return;
+ uint64_t now=0; absolutetime_to_nanoseconds(mach_absolute_time(),&now);
+ const uint32_t ms=static_cast<uint32_t>(now/1000000ULL);
+ if(!g15LcEir[0]){g15LcEir[1]=ms;g15LcEir[2]=id;g15LcEir[3]=pid;g15LcEir[4]=d0;g15LcEir[5]=tail;g15LcEir[6]=v;
+  g15LcEir[7]=g15PsrR(0x20B8);g15LcEir[8]=g15E4St[0];}
+ ++g15LcEir[0]; g15LcEir[9]=v; g15LcEir[10]=ms; g15LcEir[11]=id;
+}
 static void g15LcCheck(uint64_t key,volatile uint32_t *lrc) {
  if(g15LcOn<=0)return;
  G15LcSlot *sl=nullptr;
@@ -5369,6 +5405,11 @@ static void g15LcCheck(uint64_t key,volatile uint32_t *lrc) {
  uint32_t outros=0;
  for(uint32_t i=0;i<g15LcSt[9] && i<g15LcW;++i)if(!val[i] && sl->a[i]!=b[i])++outros;
  g15LcSt[3]=outros; g15LcSt[4]=pares; ++g15LcSt[1];
+ if(g15LcSt[1]==1 || g15LcSt[1]==10) {   // v8h33
+  const uint32_t k=g15LcSt[1]==1?0:2;
+  for(uint32_t i=0;i<g15LcW;++i){g15LcFull[k][i]=sl->a[i];g15LcFull[k+1][i]=b[i];}
+  ++g15LcFullN;
+ }
  sl->key=0;
 }
 static void g15LcHangSnap(uint32_t id) {
@@ -5383,6 +5424,10 @@ static void g15LcPublish() {
  const uint32_t n=g15LcSt[7]<g15LcR?g15LcSt[7]:g15LcR;
  memcpy(buf+16+32*5,g15LcT,n*sizeof(G15LcReg));
  IORegistryEntry::getRegistryRoot()->setProperty("G15LrcDiff",buf,static_cast<unsigned>((16+32*5+n*8)*4));
+ static uint32_t fullPub {};
+ if(g15LcFullN!=fullPub){fullPub=g15LcFullN;
+  IORegistryEntry::getRegistryRoot()->setProperty("G15LrcFull",g15LcFull,static_cast<unsigned>(sizeof(g15LcFull)));}
+ IORegistryEntry::getRegistryRoot()->setProperty("G15LrcEir",g15LcEir,sizeof(g15LcEir));
 }
 static uint64_t g15E4Submit(void *,uint32_t uk,const uint32_t *desc,uint32_t cs,uint32_t r8,uint32_t r9,uint32_t tail) {
  static const uint32_t cls[6] {0,4,3,1,5,2};
@@ -5408,6 +5453,7 @@ static uint64_t g15E4Submit(void *,uint32_t uk,const uint32_t *desc,uint32_t cs,
   if(!e)g15E4Panic("sem id/tabela cheia",id,s[7],d0);
   e->lrc=d0>>12; e->id=id; e->cls=static_cast<uint8_t>(gc); e->st=5;
   if(gc==0 && lsz>=0x1000+g15LcW*4)g15LcNew(key,lrc,id);   // v8h32: antes de qualquer ajuste nosso
+  if(gc==0)g15AuxFix(lrc);   // v8h33
   if(gc==0)g15PsmiImg(lrc);   // v8h17
   ++s[1]; if(++s[7]>s[8])s[8]=s[7];
   e->cpu=lrc; g15ClfCtx(e,lrc,lsz,true,0,0);   // v8h27: imagem e anel inteiros no 1o envio
@@ -5419,6 +5465,7 @@ static uint64_t g15E4Submit(void *,uint32_t uk,const uint32_t *desc,uint32_t cs,
   e->ts=static_cast<uint32_t>(g15E8Now()/1000000000ULL);
   if(p>0){e->pid=static_cast<uint32_t>(p);if(s[15] && e->pid==s[15])g15E8WsTask=*reinterpret_cast<void *const *>(hc+0x58);}
  }
+ if(gc==0)g15EirCheck(e->id,e->pid,d0,tail);   // v8h33
  if(g15V8HSt[5] && g15V8hHeld(e) && (g15E7Dead || (g15E8BanN && g15E8IsBanned(e))))g15V8hReleaseAll();   // v8h
  g15Clf(lrc+0x101C/4); __asm__ volatile("mfence":::"memory"); const uint32_t v8old=lrc[0x101C/4];   // v8: so o trecho novo
  const uint32_t v8from=g15V8hEnd(e);   // v8h: retido -> o trecho novo comeca no tail retido
