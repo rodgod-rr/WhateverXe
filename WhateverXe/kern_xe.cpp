@@ -4966,10 +4966,44 @@ static void g15E4Want(uint32_t action,uint32_t id,uint32_t dw2=~0U) {g15Ct70Want
 static void g15E8DropStamp(G15E4Ctx *e);
 static bool g15E8IsBanned(const G15E4Ctx *e);
 static void g15E8BanSubmit(G15E4Ctx *e,uint32_t tail);
+// v8h15 (02/12): a v8h14 so protegia o coletor (isContextIdle); a soltura no fim do processo (g15E7PreFree, free da Apple)
+// e o g15E4Free chamavam o desligamento (MODE_SET 0) com o contexto ainda carregado no motor -> preempt-to-idle junto com a
+// carga do proximo -> RCS parado (EXECLIST 0x4000309e). Aqui, para todos os caminhos: com o contexto carregado (RING_START
+// do motor = o da imagem e EXECLIST bit 3), espera ate 50 ms o motor trocar (como a barreira do motor do i915); se nao
+// trocar, segue e conta. debug.g15g70resid_info = checados/residentes/sairam/forcados/espera max us/ultimo id forcado.
+// -wex-g15-guc70-noresid desliga (junto com o da v8h14).
+static int g15GcResid=-1;
+static uint32_t g15DropRs[6] {};
+static void g15DropResid(const G15E4Ctx *e) {
+ if(g15GcResid<0)g15GcResid=checkKernelArgument("-wex-g15-guc70-noresid")?0:1;
+ if(!g15GcResid || !g15HangMmio || !e->cpu)return;
+ static const uint32_t eb[4] {0x2000,0x1C0000,0x1C8000,0x22000};
+ auto r=[&](uint32_t o){return *reinterpret_cast<volatile uint32_t *>(g15HangMmio+o);};
+ const uint32_t b=eb[e->cls&3];
+ g15Clf(e->cpu+0x1000/4); __asm__ volatile("mfence":::"memory");
+ const uint32_t rs=e->cpu[0x1024/4]&~0xFFFU;
+ ++g15DropRs[0];
+ auto res=[&]{return rs && (r(b+0x38)&~0xFFFU)==rs && (r(b+0x234)&8);};
+ if(!res())return;
+ ++g15DropRs[1];
+ uint32_t us=0;
+ while(us<50000 && res()){IODelay(100);us+=100;}
+ if(us>g15DropRs[4])g15DropRs[4]=us;
+ if(res()){++g15DropRs[3];g15DropRs[5]=e->id;} else ++g15DropRs[2];
+}
+static int g15DropRsSysctl SYSCTL_HANDLER_ARGS {
+ (void)arg1;(void)arg2;
+ char t[128];
+ snprintf(t,sizeof(t),"on %d | checados %u | residentes %u | sairam %u | forcados %u | max %u us | ultimo %u",g15GcResid,
+  g15DropRs[0],g15DropRs[1],g15DropRs[2],g15DropRs[3],g15DropRs[4],g15DropRs[5]);
+ return sysctl_handle_string(oidp,t,0,req);
+}
+SYSCTL_PROC(_debug,OID_AUTO,g15g70resid_info,CTLTYPE_STRING|CTLFLAG_RD|CTLFLAG_LOCKED,nullptr,0,g15DropRsSysctl,"A","");
 static void g15E4Drop(G15E4Ctx *e,bool stamp=true) {
  g15V8hDropOne(e,stamp);   // v8h: so o retido DESTE contexto volta a LRC (sem ligar); os outros seguem retidos
  const uint32_t id=e->id; g15E4DropCur=e;   // v8h13
  if(e->st!=5 && !g15E7Dead) {   // etapa 7: st 5 = nao registrado no GuC atual (depois da recarga)
+  if(e->st==3)g15DropResid(e);   // v8h15
   if(e->st==3){g15E4Want(0x1002,id,0);const uint32_t q[3] {0x1001,id,0};g15E4Send(q,3);g15E4Wait(0x1002,id);}
   g15E4Want(0x4600,id); const uint32_t q[2] {0x4503,id}; g15E4Send(q,2); g15E4Wait(0x4600,id);
   g15E4Want(0,0);
@@ -5139,7 +5173,6 @@ static uint32_t g15E4DetachN {};
 // isKmdContextIdle lia, e do i915: o contexto so e solto depois que o motor troca para outro (barreira do motor no
 // intel_context_unpin). G15Guc70GcIdle[5] = ocupados por estarem no motor. -wex-g15-guc70-noresid desliga.
 static uint32_t g15GcIdleSt[6] {};
-static int g15GcResid=-1;
 static bool g15GcIdle(void *,const uint8_t *hc) {
  ++g15GcIdleSt[0];
  if(g15E7Dead || !g15E4Lock || !IOLockTryLock(g15E4Lock)){++g15GcIdleSt[4];return false;}
@@ -8792,7 +8825,7 @@ bool XE::xelpInstallHostRPS(KernelPatcher &patcher,size_t index,mach_vm_address_
     if(ready) {   // G15 #176: governador pela atividade (ligado por padrao)
         char arg[8];
         if(PE_parse_boot_argn("-wex-g15-gtgov-off",arg,sizeof(arg)))g15GtGov=0;
-        sysctl_register_oid(&sysctl__debug_g15gtgov);sysctl_register_oid(&sysctl__debug_g15gtgov_info);sysctl_register_oid(&sysctl__debug_g15g70synsw);sysctl_register_oid(&sysctl__debug_g15g70synsw_info);
+        sysctl_register_oid(&sysctl__debug_g15gtgov);sysctl_register_oid(&sysctl__debug_g15gtgov_info);sysctl_register_oid(&sysctl__debug_g15g70synsw);sysctl_register_oid(&sysctl__debug_g15g70synsw_info);sysctl_register_oid(&sysctl__debug_g15g70resid_info);
     }
     return ready;
 }
