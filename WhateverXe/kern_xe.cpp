@@ -6192,8 +6192,9 @@ static void g15Ads70Build(void *guc,volatile uint8_t *mmio) {
  prm[0]=1U|2U|4U|(1U<<4)|(15U<<6)|(0U<<10)|(logG&~0xFFFU);     // LOG: VALID|HALF_FULL|CAPTURE_1M, crash 8K, debug 64K, capture 1M
  prm[1]=(1U<<14)|(1U<<18)|(((g15Guc70Ver>>8)&0xFF)>=7?(1U<<22):0); // WA: PRE_PARSER, POLLCS, TSC_CHECK_ON_RC6 (70.7+)
  // v8h29 (03/12): WA igual ao driver Intel do Windows nesta maquina (SOFT_SCRATCH_2 = 0x00045840): bits 6 e 12 (sem nome
- // no Linux), 11 DUAL_QUEUE, 14 PRE_PARSER, 18 POLLCS; sem o 22 (TSC_CHECK_ON_RC6). -wex-g15-guc70-walinux volta ao do Linux.
- if(!checkKernelArgument("-wex-g15-guc70-walinux"))prm[1]=0x00045840U;
+ // no Linux), 11 DUAL_QUEUE, 14 PRE_PARSER, 18 POLLCS; sem o 22 (TSC_CHECK_ON_RC6). v8h29b: travou aos 303 s com "GuC sem
+ // resposta" -> padrao volta ao do Linux; -wex-g15-guc70-wawin liga o valor do Windows.
+ if(checkKernelArgument("-wex-g15-guc70-wawin"))prm[1]=0x00045840U;
  if(checkKernelArgument("-wex-g15-gucwa-off"))prm[1]=0;
  // v8h28 (03/12): FEATURE como o Xe (guc_ctl_feature_flags) e o driver Intel do Windows nesta maquina (SOFT_SCRATCH_3 =
  // 0x0100003E): ENABLE_LITE_RESTORE (bit 4; o Xe liga sempre) e DISABLE_MULTI_QUEUE (bit 24; o Xe liga no GuC < 70.66, o
