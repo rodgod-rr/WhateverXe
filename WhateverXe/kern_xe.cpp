@@ -5387,7 +5387,7 @@ static bool g15InhCtl(volatile uint32_t *lrc) {   // CTX_CONTROL no dw 3 do esta
  return x[2]==0x2244;
 }
 static void g15InhNew(uint64_t key,volatile uint32_t *lrc) {
- if(g15InhOn<0)g15InhOn=checkKernelArgument("-wex-g15-guc70-noinhibit")?0:1;
+ if(g15InhOn<0)g15InhOn=checkKernelArgument("-wex-g15-guc70-inhibit")?1:0;   // v8h34b: desligado por padrao (v8h34 = gpuRestart a cada 20-30 s)
  if(!g15InhOn)return;
  volatile uint32_t *x=lrc+0x1000/4;
  g15E7Flush(x,0x40); __asm__ volatile("mfence":::"memory");
