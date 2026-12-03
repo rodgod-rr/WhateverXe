@@ -5074,6 +5074,41 @@ static void g15SynSwFix(const G15E4Ctx *e,uint32_t from,uint32_t to) {
   pp=(pp+4*len)&(sz-1); rem-=4*len;
  }
 }
+// G15 GuC 70 v8h26 (03/12): o 1o envio de processo novo que trava e um compute pelo pipeline de MIDIA: o batch faz
+// PIPELINE_SELECT 0x69041301 (media, Media Sampler DOP Clock Gate DESLIGADO) e nao volta; depois o anel da Apple (doador ICL,
+// gen11) manda PIPE_CONTROL com bits 3D. PRM TGL vol14: "RCS is not waking up fixed function clock when specific 3d related
+// bits are programmed in pipecontrol in compute mode" e p46 (contexto sai com o Media Sampler DOP CG desligado). Correcao:
+// logo depois do BB_START do envio, o 1o SRM (timestamp alto, 0x12400002) vira PIPELINE_SELECT 3D com o DOP CG ligado
+// (0x69041310: mascaras 1:0 e 4; selecao 0 = 3D; bit 4 = 1) + 3 MI_NOOP. O fim do batch do UMD ja faz o PIPE_CONTROL com
+// flush+stall e o de invalidacao que o PRM pede antes do PIPELINE_SELECT. Custo: o 1o timestamp alto do fim fica velho.
+// -wex-g15-guc70-nopsel desliga. g15PselN = segmentos, trocados, sem SRM depois do BB_START.
+static int g15PselOn=-1; static uint32_t g15PselN[3] {};
+static void g15PselFix(const G15E4Ctx *e,uint32_t from,uint32_t to) {
+ if(g15PselOn<0)g15PselOn=checkKernelArgument("-wex-g15-guc70-nopsel")?0:1;
+ if(!g15PselOn || e->cls!=0)return;
+ uint32_t sz=0; auto rg=g15E7Ring(e,sz); if(!rg || sz<0x1000 || (sz&(sz-1)))return;
+ uint32_t pp=from&(sz-1); const uint32_t end=to&(sz-1); uint32_t rem=(end+sz-pp)&(sz-1);
+ if(!rem)return; ++g15PselN[0];
+ auto at=[&](uint32_t j)->volatile uint32_t &{return rg[((pp+4*j)&(sz-1))/4];};
+ bool afterBb=false;
+ while(rem) {
+  const uint32_t d=at(0), ty=d>>29; uint32_t len=0, op=0xFF;
+  if(ty==0){op=(d>>23)&0x3F; len=op<0x10?1:(d&0xFF)+2;}
+  else if(ty==2 || ty==3)len=(d&0xFF)+2;
+  else break;
+  if(len*4>rem)break;
+  if(ty==0 && op==0x31 && (d&0x100) && !(d&(1U<<22)))afterBb=true;   // BB_START PPGTT de 1o nivel (o batch do app)
+  else if(afterBb) {
+   if(ty==0 && op==0x24 && len==4) {
+    at(0)=0x69041310U; at(1)=0; at(2)=0; at(3)=0;
+    for(uint32_t k=0;k<4;++k)g15Clf(&at(k));
+    __asm__ volatile("mfence":::"memory"); ++g15PselN[1];
+   } else ++g15PselN[2];
+   afterBb=false;
+  }
+  pp=(pp+4*len)&(sz-1); rem-=4*len;
+ }
+}
 static int g15SynSwSysctl SYSCTL_HANDLER_ARGS {
  (void)arg1;(void)arg2;
  if(g15SynSwOn<0)g15SynSwOn=checkKernelArgument("-wex-g15-guc70-synsw-off")?0:1;
@@ -5172,12 +5207,12 @@ static void g15PsmiImg(volatile uint32_t *lrc) {
 static int g15PsmiSysctl SYSCTL_HANDLER_ARGS {
  (void)arg1;(void)arg2;
  if(g15MocsN && !g15MocsPub){g15MocsPub=true;IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70Mocs",g15Mocs,sizeof(g15Mocs));}   // v8h18
- char t[448];
+ char t[512];
  snprintf(t,sizeof(t),"on %d | aplicado %u | conferido %u | perdido %u | 0x2050 %08x | ack %08x | img %u/%u/%u ult %08x"
-  " | eng %d x%u mode %x/%x/%x/%x hwstam %x/%x/%x/%x | semctxbb %d vazio %d ptr %08x | 2580 %d | gsync %d x%u/%u %08x | fr %d n %u",
+  " | eng %d x%u mode %x/%x/%x/%x hwstam %x/%x/%x/%x | semctxbb %d vazio %d ptr %08x | 2580 %d | gsync %d x%u/%u %08x | fr %d n %u | psel %d %u/%u/%u",
   g15PsmiOn,g15PsmiN[0],g15PsmiN[1],g15PsmiN[2],g15PsmiN[3],g15PsmiN[4],g15PsmiI[0],g15PsmiI[1],g15PsmiI[2],g15PsmiI[3],
   g15EngOn,g15EngRb[8],g15EngRb[0],g15EngRb[1],g15EngRb[2],g15EngRb[3],g15EngRb[4],g15EngRb[5],g15EngRb[6],g15EngRb[7],
-  (int)g15NoCtxBB,(int)g15CtxBBVazio,__atomic_load_n(&tglCPSCounts[3],__ATOMIC_RELAXED),(int)g15Cs2580,g15GsyOn,g15GsyG[0],g15GsyG[1],g15GsyG[2],g15ForceRestore,g15FrN);
+  (int)g15NoCtxBB,(int)g15CtxBBVazio,__atomic_load_n(&tglCPSCounts[3],__ATOMIC_RELAXED),(int)g15Cs2580,g15GsyOn,g15GsyG[0],g15GsyG[1],g15GsyG[2],g15ForceRestore,g15FrN,g15PselOn,g15PselN[0],g15PselN[1],g15PselN[2]);
  return sysctl_handle_string(oidp,t,0,req);
 }
 SYSCTL_PROC(_debug,OID_AUTO,g15g70psmi_info,CTLTYPE_STRING|CTLFLAG_RD|CTLFLAG_LOCKED,nullptr,0,g15PsmiSysctl,"A","");
@@ -5216,6 +5251,7 @@ static uint64_t g15E4Submit(void *,uint32_t uk,const uint32_t *desc,uint32_t cs,
  g15Clf(lrc+0x101C/4); __asm__ volatile("mfence":::"memory"); const uint32_t v8old=lrc[0x101C/4];   // v8: so o trecho novo
  const uint32_t v8from=g15V8hEnd(e);   // v8h: retido -> o trecho novo comeca no tail retido
  g15SynSwFix(e,v8from,tail);   // v8h11
+ g15PselFix(e,v8from,tail);    // v8h26
  if(g15SLOn())g15SLSubmit(e,v8from,tail,gc);   // v8d
  // v8h: espera de serializacao ainda nao satisfeita (ou contexto ja retido) -> o trecho fica no host: o tail nao vai a LRC
  // nem ao GuC ate o slot chegar (g15V8hPump). Fora: tarefa banida e GuC parado seguem o caminho antigo.
