@@ -5117,6 +5117,38 @@ static void g15PselFix(const G15E4Ctx *e,uint32_t from,uint32_t to) {
   pp=(pp+4*len)&(sz-1); rem-=4*len;
  }
 }
+// G15 GuC 70 v8h31 (03/12): arbitragem no anel. Na trava o EXECLIST_STATUS fica com Arbitration Enable = 0 e o
+// preempt-to-idle pendente, mesmo com o MI_ARB_ON_OFF|ENABLE no batch por contexto (v8h30). O i915 fecha cada pedido
+// com MI_ARB_ON_OFF|ENABLE (+ MI_ARB_CHECK, gen8_emit_wa_tail) e o xe abre todo anel novo com ARB enable; o anel da
+// Apple termina em MI_REPORT_HEAD e nao tem nenhum. Aqui, no trecho novo do anel (todas as classes): o 1o MI_NOOP do
+// trecho e o MI_NOOP de alinhamento logo depois do BB_START do app viram MI_ARB_ON_OFF|ENABLE (1 dw, mesmo tamanho).
+// O MI_REPORT_HEAD fica (a Apple pode ler o head que ele grava). -wex-g15-guc70-noarbring desliga.
+// g15ArbN: 0 trechos, 1 NOOP do inicio trocados, 2 NOOP depois do batch trocados, 3 trechos sem NOOP aproveitavel.
+static int g15ArbOn=-1; static uint32_t g15ArbN[4] {};
+static void g15ArbFix(const G15E4Ctx *e,uint32_t from,uint32_t to) {
+ if(g15ArbOn<0)g15ArbOn=checkKernelArgument("-wex-g15-guc70-noarbring")?0:1;
+ if(!g15ArbOn)return;
+ uint32_t sz=0; auto rg=g15E7Ring(e,sz); if(!rg || sz<0x1000 || (sz&(sz-1)))return;
+ uint32_t pp=from&(sz-1); const uint32_t end=to&(sz-1); uint32_t rem=(end+sz-pp)&(sz-1);
+ if(!rem)return; ++g15ArbN[0];
+ auto at=[&](uint32_t j)->volatile uint32_t &{return rg[((pp+4*j)&(sz-1))/4];};
+ bool afterBb=false, first=true, any=false;
+ while(rem) {
+  const uint32_t d=at(0), ty=d>>29; uint32_t len=0, op=0xFF;
+  if(ty==0){op=(d>>23)&0x3F; len=op<0x10?1:(d&0xFF)+2;}
+  else if(ty==2 || ty==3)len=(d&0xFF)+2;
+  else break;
+  if(len*4>rem)break;
+  if(d==0 && (first || afterBb)) {
+   at(0)=0x04000001U; g15Clf(&at(0)); __asm__ volatile("mfence":::"memory");
+   ++g15ArbN[first?1:2]; any=true; afterBb=false;
+  } else if(ty==0 && op==0x31 && (d&0x100) && !(d&(1U<<22)))afterBb=true;
+  else afterBb=false;
+  first=false;
+  pp=(pp+4*len)&(sz-1); rem-=4*len;
+ }
+ if(!any)++g15ArbN[3];
+}
 // G15 GuC 70 v8h27 (03/12): coerencia CPU->GPU. A Apple (doador ICL) escreve a imagem do contexto novo e o anel pela CPU;
 // o i915 faz flush explicito da imagem depois de prepara-la (lrc_init_state/__i915_gem_object_flush_map) e o anel e WC.
 // Aqui: no 1o envio de cada contexto, clflush da imagem inteira (LRC) e do anel inteiro; em todo envio, clflush do trecho
@@ -5155,6 +5187,13 @@ static int g15SynSwInfoSysctl SYSCTL_HANDLER_ARGS {
 }
 SYSCTL_PROC(_debug,OID_AUTO,g15g70synsw,CTLTYPE_INT|CTLFLAG_RW|CTLFLAG_LOCKED,nullptr,0,g15SynSwSysctl,"I","");
 SYSCTL_PROC(_debug,OID_AUTO,g15g70synsw_info,CTLTYPE_STRING|CTLFLAG_RD|CTLFLAG_LOCKED,nullptr,0,g15SynSwInfoSysctl,"A","");
+static int g15ArbInfoSysctl SYSCTL_HANDLER_ARGS {   // v8h31
+ (void)arg1;(void)arg2;
+ char t[128];
+ snprintf(t,sizeof(t),"on %d | trechos %u | inicio %u | depois_bb %u | sem_noop %u",g15ArbOn,g15ArbN[0],g15ArbN[1],g15ArbN[2],g15ArbN[3]);
+ return sysctl_handle_string(oidp,t,0,req);
+}
+SYSCTL_PROC(_debug,OID_AUTO,g15g70arb_info,CTLTYPE_STRING|CTLFLAG_RD|CTLFLAG_LOCKED,nullptr,0,g15ArbInfoSysctl,"A","");
 // v8h17 (03/12): Wa_1607030317/Wa_1607186500/Wa_1607297627 (PRM TGL vol. 14: "When Semaphore/Wait for event does not get
 // satisfied, power management logic in CS might decide to Initiate Idle clock gating flows" -> CS trava). O i915 aplica em
 // TGL/RKL/DG1/ADL-S/ADL-P como permanente (rcs_engine_wa_init): RING_PSMI_CTL do RCS (0x2050) com
@@ -5283,6 +5322,7 @@ static uint64_t g15E4Submit(void *,uint32_t uk,const uint32_t *desc,uint32_t cs,
  const uint32_t v8from=g15V8hEnd(e);   // v8h: retido -> o trecho novo comeca no tail retido
  g15SynSwFix(e,v8from,tail);   // v8h11
  g15PselFix(e,v8from,tail);    // v8h26
+ g15ArbFix(e,v8from,tail);     // v8h31 (depois do Psel: ele procura o NOOP de alinhamento)
  g15ClfCtx(e,lrc,lsz,false,v8from,tail);   // v8h27: trecho novo do anel
  if(g15SLOn())g15SLSubmit(e,v8from,tail,gc);   // v8d
  // v8h: espera de serializacao ainda nao satisfeita (ou contexto ja retido) -> o trecho fica no host: o tail nao vai a LRC
@@ -7238,7 +7278,7 @@ template<class R> static void g15HrSnap(R r,const uint32_t *ccid) {
   static const uint32_t xo[12] {0x20BC,0x20D8,0x23A0,0x2510,0x2514,0x8000,0xCF68,0x209C,0x229C,0x20EC,0x2234,0x2238};
   for(int j=0;j<12;++j)x[j]=r(xo[j]);
   for(int j=0;j<12;++j)x[12+j]=r(0x2370+4*j);
-  x[24]=g15V8h30[0]; x[25]=g15V8h30[1];
+  x[24]=g15V8h30[0]; x[25]=g15V8h30[1]; x[26]=g15ArbN[0]; x[27]=g15ArbN[1]; x[28]=g15ArbN[2]; x[29]=g15ArbN[3];
  }
  // v8h10: imagem (LRC) do contexto no RCS e dos contextos RCS ligados com trabalho pendente (quem deveria entrar). Por
  // contexto, 128 u32: 0 id|cls<<16|st<<24|no-motor<<31, 1 pid, 2 lrc, 3 d0, 4 ts, 5 head e 6 tail da imagem, 7 tamanho do
@@ -9096,7 +9136,7 @@ bool XE::xelpInstallHostRPS(KernelPatcher &patcher,size_t index,mach_vm_address_
     if(ready) {   // G15 #176: governador pela atividade (ligado por padrao)
         char arg[8];
         if(PE_parse_boot_argn("-wex-g15-gtgov-off",arg,sizeof(arg)))g15GtGov=0;
-        sysctl_register_oid(&sysctl__debug_g15gtgov);sysctl_register_oid(&sysctl__debug_g15gtgov_info);sysctl_register_oid(&sysctl__debug_g15g70synsw);sysctl_register_oid(&sysctl__debug_g15g70synsw_info);sysctl_register_oid(&sysctl__debug_g15g70resid_info);sysctl_register_oid(&sysctl__debug_g15g70psmi_info);
+        sysctl_register_oid(&sysctl__debug_g15gtgov);sysctl_register_oid(&sysctl__debug_g15gtgov_info);sysctl_register_oid(&sysctl__debug_g15g70synsw);sysctl_register_oid(&sysctl__debug_g15g70synsw_info);sysctl_register_oid(&sysctl__debug_g15g70arb_info);sysctl_register_oid(&sysctl__debug_g15g70resid_info);sysctl_register_oid(&sysctl__debug_g15g70psmi_info);
     }
     return ready;
 }
