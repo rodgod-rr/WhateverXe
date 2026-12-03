@@ -7095,6 +7095,50 @@ static void g15GgttCopy(uint32_t ga,uint32_t *out,uint32_t *h) {
  for(int i=0;i<64;++i)out[i]=va[off/4+i];
  h[3]=off<<16;
  mp->release(); md->release();
+}
+// v8h25 (03/12): o 1o envio de processo novo chama um batch PPGTT (BB_START 18800101, bit 8) que o g15GgttCopy le errado
+// (zeros). Copia fisica de ate 'len' bytes de uma pagina (pa alinhado dentro da pagina) e caminhada de 4 niveis do PPGTT
+// a partir do PML4 da imagem (PDP0 0x2270/0x2274). G15Guc70HangPp = 2 x [0 va lo, 1 va hi, 2 pml4 lo, 3 pml4 hi,
+// 4 estado (0 ok, 1..4 entrada ausente no nivel, 5 sem mapa, 8 sem PML4, 9 sem va), 5 PTE lo, 6 PTE hi, 7 bytes, 8.. dados 512 u32].
+static bool g15PhysRead(uint64_t pa,void *out,uint32_t len) {
+ if(!len || ((pa&0xFFF)+len)>4096)return false;
+ auto md=IOMemoryDescriptor::withPhysicalAddress(static_cast<IOPhysicalAddress>(pa&~0xFFFULL),4096,kIODirectionIn);
+ if(!md)return false;
+ auto mp=md->createMappingInTask(kernel_task,0,kIOMapAnywhere|kIOMapReadOnly);
+ if(!mp){md->release();return false;}
+ auto va=reinterpret_cast<const volatile uint8_t *>(mp->getVirtualAddress())+(pa&0xFFF);
+ auto o=static_cast<uint8_t *>(out); for(uint32_t i=0;i<len;++i)o[i]=va[i];
+ mp->release(); md->release(); return true;
+}
+static uint32_t g15HrP[2][8+512] {};
+static uint32_t g15PpWalk(uint64_t pml4,uint64_t va,uint64_t &pte) {
+ const uint64_t am=0x00007FFFFFFFF000ULL; uint64_t t=pml4&am; pte=0;
+ for(int lv=0;lv<4;++lv) {
+  const unsigned idx=static_cast<unsigned>((va>>(39-9*lv))&511); uint64_t e=0;
+  if(!g15PhysRead(t+idx*8,&e,8))return 5;
+  pte=e; if(!(e&1))return 1+lv;
+  if(lv==3)return 0;
+  if((lv==1 || lv==2) && (e&0x80)){   // pagina grande (1 GB no PDP, 2 MB no PD): o "pte" aponta direto
+   const uint64_t sz=lv==1?(1ULL<<30):(1ULL<<21); pte=(e&am&~(sz-1))|(va&(sz-1)&~0xFFFULL)|1; return 0;
+  }
+  t=e&am;
+ }
+ return 0;
+}
+static void g15PpCopy(uint64_t pml4,uint64_t va,uint32_t *h) {
+ bzero(h,(8+512)*4); h[0]=static_cast<uint32_t>(va); h[1]=static_cast<uint32_t>(va>>32);
+ h[2]=static_cast<uint32_t>(pml4); h[3]=static_cast<uint32_t>(pml4>>32);
+ if(!(pml4&~0xFFFULL)){h[4]=8;return;} if(!va){h[4]=9;return;}
+ uint32_t got=0; uint64_t v=va&~3ULL;
+ while(got<512*4) {
+  uint64_t pte=0; const uint32_t st=g15PpWalk(pml4,v,pte);
+  if(!got){h[5]=static_cast<uint32_t>(pte);h[6]=static_cast<uint32_t>(pte>>32);}
+  if(st){if(!got)h[4]=st;break;}
+  uint32_t n=4096-static_cast<uint32_t>(v&0xFFF); if(n>512*4-got)n=512*4-got;
+  if(!g15PhysRead((pte&0x00007FFFFFFFF000ULL)|(v&0xFFF),reinterpret_cast<uint8_t *>(h+8)+got,n)){if(!got)h[4]=5;break;}
+  got+=n; v+=n;
+ }
+ h[7]=got;
 } static uint32_t g15HrC[2][4][128] {};   // v8h10
 static uint32_t g15HrR[2][4][64] {};
 static uint32_t g15HrT[2][9] {};   // v8h18: 0 senha t0, 1 senha t1, 2 estado, 3 EXECLIST t1, 4 ACTHD t1, 5 HEAD t1, 6 EXECLIST t0, 7 ACTHD t0, 8 HEAD t0   // v8h16: anel inteiro (no motor: 0x100 antes do head; pendente: a partir do head)
@@ -7147,6 +7191,13 @@ template<class R> static void g15HrSnap(R r,const uint32_t *ccid) {
  uint32_t pc=0;
  for(int j=24;j+1<104 && !pc;++j)if(c[0][j]==0x21C0)pc=c[0][j+1]&~0xFFFU;
  g15GgttCopy(pc,g15HrB[bi][1],g15HrBh[bi][1]);
+ {   // v8h25: batch PPGTT do contexto no motor: inicio pelo BB_START do anel (18800101 lo hi), senao a pagina do BBADDR
+  uint32_t lo=0,hi=0,ql=0,qh=0;
+  for(int j=24;j+1<104;++j){if(c[0][j]==0x2270)ql=c[0][j+1]; else if(c[0][j]==0x2274)qh=c[0][j+1];}
+  for(int j=0;j+2<64;++j)if((rr[0][j]&0xFFFFFEFFU)==0x18800001U && (rr[0][j]&0x100)){lo=rr[0][j+1];hi=rr[0][j+2];}
+  if(!lo){lo=s[4+11]&~0xFFFU;hi=0;}
+  g15PpCopy((static_cast<uint64_t>(qh)<<32)|ql,(static_cast<uint64_t>(hi&0xFFFF)<<32)|lo,g15HrP[bi]);
+ }
  {   // v8h18: senha da Apple (GGTT 0x40001000) e o RCS, duas vezes com 200 ms entre elas: anda ou nao anda
   uint32_t tb[64],th[4]; auto &T=g15HrT[bi];
   g15GgttCopy(0x40001000,tb,th); T[0]=tb[0]; T[2]=th[3]&0xFFFF; T[6]=r(0x2234); T[7]=r(0x2074); T[8]=r(0x2034);
@@ -7450,6 +7501,7 @@ static void g15E7Fire(thread_call_param_t,thread_call_param_t) {
  if(g15HrN)IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70HangRing",g15HrR,sizeof(g15HrR));   // v8h16
  if(g15HrN)IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70HangTicket",g15HrT,sizeof(g15HrT));   // v8h18
  if(g15HrWN)IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70HangWait",g15HrW,sizeof(g15HrW));   // v8h13
+ if(g15HrN){IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70HangPp",g15HrP,sizeof(g15HrP));}   // v8h25
  if(g15HrN){IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70HangBb",g15HrB,sizeof(g15HrB));IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70HangBbH",g15HrBh,sizeof(g15HrBh));}   // v8h12
  IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70E7",g15E7,sizeof(g15E7));
  IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70E8",g15E8,sizeof(g15E8));IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70V8",g15V8C,sizeof(g15V8C));
