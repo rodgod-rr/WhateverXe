@@ -4932,6 +4932,25 @@ static void g15E4Fast(const uint32_t *a,uint32_t n) {
  ++g15E4St[22];
 }
 // Espera o evento G2H {acao, id} (g15Ct70Want armado ANTES do envio do pedido).
+// v8h13 (02/12): qual pedido ficou sem resposta no gatilho 5 e se era o desligamento do contexto que esta no motor (na
+// trava o EXECLIST_STATUS do RCS = Pending Load + Preempt to Idle Pending + Two Pending Loads; o preempt-to-idle vem do
+// MODE_SET 0 do g15E4Drop). G15Guc70HangWait = 2 x 16 u32 (1a e ultima): 0 numero, 1 ms, 2 acao, 3 id, 4 id do contexto
+// em g15E4Drop (0xFFFF = nenhum), 5 classe dele, 6 RING_START dele (imagem), 7 head e 8 tail da imagem, 9 RCS RING_START,
+// 10 RCS EXECLIST_STATUS lo, 11 hi, 12 RCS HEAD, 13 RCS TAIL, 14 BCS RING_START, 15 BCS EXECLIST_STATUS lo.
+static const struct G15E4Ctx *g15E4DropCur {};
+static uint32_t g15HrW[2][16] {}; static uint32_t g15HrWN {};
+static void g15HrWait(uint32_t action,uint32_t id) {
+ uint32_t *w=g15HrW[g15HrWN?1:0]; bzero(w,16*4); ++g15HrWN;
+ w[0]=g15HrWN; w[1]=static_cast<uint32_t>(g15E8Now()/1000000ULL); w[2]=action; w[3]=id; w[4]=0xFFFF;
+ if(auto e=g15E4DropCur) {
+  w[4]=e->id; w[5]=e->cls;
+  if(auto c=e->cpu){g15Clf(c+0x1000/4); __asm__ volatile("mfence":::"memory"); w[6]=c[0x1024/4]; w[7]=c[0x1014/4]; w[8]=c[0x101C/4];}
+ }
+ if(auto m=g15HangMmio) {
+  auto r=[&](uint32_t o){return *reinterpret_cast<volatile uint32_t *>(m+o);};
+  w[9]=r(0x2038); w[10]=r(0x2234); w[11]=r(0x2238); w[12]=r(0x2034); w[13]=r(0x2030); w[14]=r(0x22038); w[15]=r(0x22234);
+ }
+}
 static void g15E4Wait(uint32_t action,uint32_t id) {
  for(uint32_t us=0;us<1000000;us+=10) {
   if(g15Ct70Want[2])return;
@@ -4939,6 +4958,7 @@ static void g15E4Wait(uint32_t action,uint32_t id) {
   if(g15Ct70Want[2] || g15E7Dead)return;
   IODelay(10);
  }
+ g15HrWait(action,id);   // v8h13
  if(!g15E7HangPanic()){g15E7Dead=1;__atomic_or_fetch(&g15E7Want,0x10U,__ATOMIC_RELAXED);g15E7Kick(0,5);return;}
  g15E4Panic("G2H nao veio",action,id,0);
 }
@@ -4948,12 +4968,13 @@ static bool g15E8IsBanned(const G15E4Ctx *e);
 static void g15E8BanSubmit(G15E4Ctx *e,uint32_t tail);
 static void g15E4Drop(G15E4Ctx *e,bool stamp=true) {
  g15V8hDropOne(e,stamp);   // v8h: so o retido DESTE contexto volta a LRC (sem ligar); os outros seguem retidos
- const uint32_t id=e->id;
+ const uint32_t id=e->id; g15E4DropCur=e;   // v8h13
  if(e->st!=5 && !g15E7Dead) {   // etapa 7: st 5 = nao registrado no GuC atual (depois da recarga)
   if(e->st==3){g15E4Want(0x1002,id,0);const uint32_t q[3] {0x1001,id,0};g15E4Send(q,3);g15E4Wait(0x1002,id);}
   g15E4Want(0x4600,id); const uint32_t q[2] {0x4503,id}; g15E4Send(q,2); g15E4Wait(0x4600,id);
   g15E4Want(0,0);
  }
+ g15E4DropCur=nullptr;   // v8h13
  if(g15SLOn())g15SLDrop(e,stamp);   // v8d: valores pendentes que se perdem
  if(stamp)g15E8DropStamp(e);   // etapa 8 (nao na troca de LRCA: a LRC velha pode estar solta): com o contexto fora do GuC (imagem salva), trabalho pendente = stamps concluidos
  if(e->hc==g15E4LastHc){g15E4LastHc=0;g15E4LastLrc=nullptr;}
@@ -7243,6 +7264,7 @@ static void g15E7Fire(thread_call_param_t,thread_call_param_t) {
  g15E8Signal();   // etapa 8: stamps concluidos (desregistro, banimento) avisados a Apple, fora da trava
  if(g15HrN)IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70HangRegs",g15Hr,sizeof(g15Hr));   // v8h9
  if(g15HrN)IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70HangCtx",g15HrC,sizeof(g15HrC));   // v8h10
+ if(g15HrWN)IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70HangWait",g15HrW,sizeof(g15HrW));   // v8h13
  if(g15HrN){IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70HangBb",g15HrB,sizeof(g15HrB));IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70HangBbH",g15HrBh,sizeof(g15HrBh));}   // v8h12
  IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70E7",g15E7,sizeof(g15E7));
  IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70E8",g15E8,sizeof(g15E8));IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70V8",g15V8C,sizeof(g15V8C));
