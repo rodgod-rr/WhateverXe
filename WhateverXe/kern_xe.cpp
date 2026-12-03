@@ -6975,6 +6975,7 @@ static void g15GgttCopy(uint32_t ga,uint32_t *out,uint32_t *h) {
  h[3]=off<<16;
  mp->release(); md->release();
 } static uint32_t g15HrC[2][4][128] {};   // v8h10
+static uint32_t g15HrR[2][4][64] {};   // v8h16: anel inteiro (no motor: 0x100 antes do head; pendente: a partir do head)
 template<class R> static void g15HrSnap(R r,const uint32_t *ccid) {
  uint32_t *s=g15Hr[g15HrN?1:0]; bzero(s,64*4); ++g15HrN;
  uint64_t now=0; absolutetime_to_nanoseconds(mach_absolute_time(),&now);
@@ -6995,6 +6996,7 @@ template<class R> static void g15HrSnap(R r,const uint32_t *ccid) {
  // anel; 8..23 PPHWSP dw 0..15; 24..103 estado de registradores dw 0..79 (LRI do CONTEXT_CONTROL, anel, BB, PDPs);
  // 104..119 anel a partir do head. Leitura depois do clflush (= o que esta na memoria). G15Guc70HangCtx = 2 x 4 x 128.
  uint32_t (*c)[128]=g15HrC[g15HrN>1?1:0]; bzero(c,4*128*4); uint32_t nc=0;
+ uint32_t (*rr)[64]=g15HrR[g15HrN>1?1:0]; bzero(rr,4*64*4);
  auto put=[&](const G15E4Ctx &o,bool onEng) {
   if(nc>=4)return; uint32_t *d=c[nc++];
   d[0]=o.id|(static_cast<uint32_t>(o.cls)<<16)|(static_cast<uint32_t>(o.st&0x7F)<<24)|(onEng?0x80000000U:0);
@@ -7006,6 +7008,8 @@ template<class R> static void g15HrSnap(R r,const uint32_t *ccid) {
   uint32_t sz=0; if(auto rg=g15E7Ring(&o,sz)) {
    d[7]=sz; const uint32_t h=(d[5]&0x1FFFFC)&(sz-1); g15E7Flush(rg,sz);
    for(int j=0;j<16;++j)d[104+j]=rg[((h+4*j)&(sz-1))/4];
+   const uint32_t h0=onEng?((h+sz-0x100)&(sz-1)):h; uint32_t *q=rr[nc-1];
+   for(int j=0;j<64;++j)q[j]=rg[((h0+4*j)&(sz-1))/4];
   }
  };
  const G15E4Ctx *on=nullptr;
@@ -7314,6 +7318,7 @@ static void g15E7Fire(thread_call_param_t,thread_call_param_t) {
  g15E8Signal();   // etapa 8: stamps concluidos (desregistro, banimento) avisados a Apple, fora da trava
  if(g15HrN)IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70HangRegs",g15Hr,sizeof(g15Hr));   // v8h9
  if(g15HrN)IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70HangCtx",g15HrC,sizeof(g15HrC));   // v8h10
+ if(g15HrN)IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70HangRing",g15HrR,sizeof(g15HrR));   // v8h16
  if(g15HrWN)IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70HangWait",g15HrW,sizeof(g15HrW));   // v8h13
  if(g15HrN){IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70HangBb",g15HrB,sizeof(g15HrB));IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70HangBbH",g15HrBh,sizeof(g15HrBh));}   // v8h12
  IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70E7",g15E7,sizeof(g15E7));
