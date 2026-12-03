@@ -5285,7 +5285,106 @@ static int g15PsmiSysctl SYSCTL_HANDLER_ARGS {
  return sysctl_handle_string(oidp,t,0,req);
 }
 SYSCTL_PROC(_debug,OID_AUTO,g15g70psmi_info,CTLTYPE_STRING|CTLFLAG_RD|CTLFLAG_LOCKED,nullptr,0,g15PsmiSysctl,"A","");
-static uint64_t g15E4Submit(void *,uint32_t uk,const uint32_t *desc,uint32_t cs,uint32_t,uint32_t,uint32_t tail) {
+// G15 GuC 70 v8h32 (03/12): captura da imagem do contexto novo (suspeita do usuario: a Apple monta a LRC do RCS por
+// software, com cara de ICL; o i915 usa a imagem salva pelo proprio HW). So leitura. No 1o envio de cada contexto novo
+// do RCS: copia g15LcW dw do estado (LRC+0x1000) ANTES de qualquer ajuste nosso (PSMI, tail). Nos envios seguintes,
+// quando o head salvo (+0x1014) muda (o HW salvou o contexto ao menos uma vez), compara com a imagem na memoria, par a
+// par das LRI da Apple: G15LrcDiff = estatisticas + tabela por registrador. Junto, o histograma dos argumentos r8/r9 do
+// submitWorkItem (ignorados pelo envio 70) e dos bits baixos do descritor. Na trava, a copia do contexto travado (nunca
+// salvo) vai para G15LrcHang. -wex-g15-guc70-nolrccap desliga.
+static constexpr uint32_t g15LcN=8, g15LcW=3072, g15LcR=512, g15LcMax=400;
+struct G15LcSlot {uint64_t key; uint32_t head0, id, used; uint32_t a[g15LcW];};
+static G15LcSlot g15LcS[g15LcN] {};
+struct G15LcReg {uint32_t reg, idx, seen, chg, a0, aLast, bLast, flags;};   // flags: b0 valor da Apple varia, b1 offset mudou
+static G15LcReg g15LcT[g15LcR] {};
+// st: 0 copias, 1 comparados, 2 slot roubado (cheio), 3 dw diferentes fora dos valores de LRI (ultimo), 4 dw de LRI (pares)
+// na ultima, 5 tabela cheia, 6 checagens sem save, 7 entradas da tabela, 8 ligado, 9 fim do parse (dw), 10 copias da trava,
+// 11 id da trava, 12 argumentos distintos, 13 argumentos fora da tabela
+static uint32_t g15LcSt[16] {};
+struct G15LcArg {uint32_t r8, r9, dlo, d1, n;};
+static G15LcArg g15LcArgs[32] {};
+static uint32_t g15LcHang[1024] {};
+static int g15LcOn=-1, g15LcUse {};
+static bool g15LcEnabled() {
+ if(g15LcOn<0){g15LcOn=checkKernelArgument("-wex-g15-guc70-nolrccap")?0:1; g15LcSt[8]=static_cast<uint32_t>(g15LcOn);}
+ return g15LcOn && g15LcSt[1]<g15LcMax;
+}
+static void g15LcArg(uint32_t r8,uint32_t r9,uint32_t d0,uint32_t d1) {
+ if(g15LcOn==0)return;
+ const uint32_t dlo=d0&0xFFF, dh=d1&0xE0000000U;
+ for(uint32_t i=0;i<32;++i) {
+  auto &a=g15LcArgs[i];
+  if(a.n && a.r8==r8 && a.r9==r9 && a.dlo==dlo && a.d1==dh){++a.n;return;}
+  if(!a.n){a.r8=r8;a.r9=r9;a.dlo=dlo;a.d1=dh;a.n=1;++g15LcSt[12];return;}
+ }
+ ++g15LcSt[13];
+}
+template<class F> static uint32_t g15LcParse(const uint32_t *a,F f) {   // percorre as LRI da imagem: f(reg, idx do valor)
+ uint32_t i=0, pares=0;
+ while(i<g15LcW) {
+  const uint32_t h=a[i];
+  if(h==0x05000000U)break;   // MI_BATCH_BUFFER_END
+  if((h>>29)==0 && ((h>>23)&0x3F)==0x22) {
+   const uint32_t len=(h&0xFF)+2;
+   for(uint32_t j=i+1;j+1<i+len && j+1<g15LcW;j+=2){f(a[j],j+1);++pares;}
+   i+=len;
+  } else ++i;
+ }
+ g15LcSt[9]=i; return pares;
+}
+static void g15LcNew(uint64_t key,volatile uint32_t *lrc,uint32_t id) {
+ if(!g15LcEnabled())return;
+ G15LcSlot *sl=nullptr;
+ for(auto &x:g15LcS)if(x.key==key){sl=&x;break;}
+ if(!sl)for(auto &x:g15LcS)if(!x.key){sl=&x;break;}
+ if(!sl){sl=&g15LcS[0];for(auto &x:g15LcS)if(x.used<sl->used)sl=&x;++g15LcSt[2];}
+ g15E7Flush(lrc+0x1000/4,g15LcW*4); __asm__ volatile("mfence":::"memory");
+ for(uint32_t i=0;i<g15LcW;++i)sl->a[i]=lrc[0x1000/4+i];
+ sl->key=key; sl->head0=lrc[0x1014/4]; sl->id=id; sl->used=++g15LcUse; ++g15LcSt[0];
+}
+static void g15LcCheck(uint64_t key,volatile uint32_t *lrc) {
+ if(g15LcOn<=0)return;
+ G15LcSlot *sl=nullptr;
+ for(auto &x:g15LcS)if(x.key==key){sl=&x;break;}
+ if(!sl)return;
+ g15E7Flush(lrc+0x1000/4,0x40); __asm__ volatile("mfence":::"memory");
+ if(lrc[0x1014/4]==sl->head0){++g15LcSt[6];return;}
+ g15E7Flush(lrc+0x1000/4,g15LcW*4); __asm__ volatile("mfence":::"memory");
+ const volatile uint32_t *b=lrc+0x1000/4;
+ static bool val[g15LcW]; bzero(val,sizeof(val));
+ const uint32_t pares=g15LcParse(sl->a,[&](uint32_t reg,uint32_t idx) {
+  val[idx]=true;
+  const uint32_t av=sl->a[idx], bv=b[idx];
+  G15LcReg *t=nullptr;
+  for(uint32_t k=0;k<g15LcSt[7];++k)if(g15LcT[k].reg==reg && g15LcT[k].idx==idx){t=&g15LcT[k];break;}
+  if(!t) {
+   if(g15LcSt[7]>=g15LcR){++g15LcSt[5];return;}
+   t=&g15LcT[g15LcSt[7]++]; t->reg=reg; t->idx=idx; t->a0=av;
+  }
+  ++t->seen; if(av!=bv)++t->chg;
+  if(av!=t->a0)t->flags|=1;
+  if(b[idx-1]!=reg)t->flags|=2;
+  t->aLast=av; t->bLast=bv;
+ });
+ uint32_t outros=0;
+ for(uint32_t i=0;i<g15LcSt[9] && i<g15LcW;++i)if(!val[i] && sl->a[i]!=b[i])++outros;
+ g15LcSt[3]=outros; g15LcSt[4]=pares; ++g15LcSt[1];
+ sl->key=0;
+}
+static void g15LcHangSnap(uint32_t id) {
+ if(g15LcOn<=0 || !id)return;
+ for(auto &x:g15LcS)if(x.key && x.id==id){for(uint32_t i=0;i<1024;++i)g15LcHang[i]=x.a[i];++g15LcSt[10];g15LcSt[11]=id;return;}
+}
+static void g15LcPublish() {
+ if(g15LcOn<=0)return;
+ static uint32_t buf[16+32*5+g15LcR*8];
+ bzero(buf,sizeof(buf));
+ memcpy(buf,g15LcSt,sizeof(g15LcSt)); memcpy(buf+16,g15LcArgs,sizeof(g15LcArgs));
+ const uint32_t n=g15LcSt[7]<g15LcR?g15LcSt[7]:g15LcR;
+ memcpy(buf+16+32*5,g15LcT,n*sizeof(G15LcReg));
+ IORegistryEntry::getRegistryRoot()->setProperty("G15LrcDiff",buf,static_cast<unsigned>((16+32*5+n*8)*4));
+}
+static uint64_t g15E4Submit(void *,uint32_t uk,const uint32_t *desc,uint32_t cs,uint32_t r8,uint32_t r9,uint32_t tail) {
  static const uint32_t cls[6] {0,4,3,1,5,2};
  const uint32_t d0=desc[0], gc=(cs&0xFF)<6?cls[cs&0xFF]:5;
  const auto hc=reinterpret_cast<const uint8_t *>(desc)-0x89;
@@ -5299,6 +5398,7 @@ static uint64_t g15E4Submit(void *,uint32_t uk,const uint32_t *desc,uint32_t cs,
  auto &s=g15E4St; ++s[0]; ++g15E3Seen[2];
  if(!g15PsmiOk || !(s[0]&0xFFF))g15PsmiApply(g15PsmiOk);   // v8h17
  s[9]=d0; s[10]=tail; s[11]=cs; s[19]|=1U<<gc; s[20]=uk; ++g15E8Cls[gc&3];
+ g15LcArg(r8,r9,d0,desc[1]);   // v8h32
  const uint64_t key=reinterpret_cast<uint64_t>(hc);
  G15E4Ctx *e=g15E4Find(key);
  if(e && e->lrc!=(d0>>12)){++s[6];g15E4Drop(e,false);e=nullptr;}
@@ -5307,10 +5407,12 @@ static uint64_t g15E4Submit(void *,uint32_t uk,const uint32_t *desc,uint32_t cs,
   e=id?g15E4Insert(key):nullptr;
   if(!e)g15E4Panic("sem id/tabela cheia",id,s[7],d0);
   e->lrc=d0>>12; e->id=id; e->cls=static_cast<uint8_t>(gc); e->st=5;
+  if(gc==0 && lsz>=0x1000+g15LcW*4)g15LcNew(key,lrc,id);   // v8h32: antes de qualquer ajuste nosso
   if(gc==0)g15PsmiImg(lrc);   // v8h17
   ++s[1]; if(++s[7]>s[8])s[8]=s[7];
   e->cpu=lrc; g15ClfCtx(e,lrc,lsz,true,0,0);   // v8h27: imagem e anel inteiros no 1o envio
  }
+ else if(gc==0 && lsz>=0x1000+g15LcW*4)g15LcCheck(key,lrc);   // v8h32
  s[12]=e->id; g15E4LastHc=key; g15E4LastLrc=lrc; e->cpu=lrc; e->d0=d0;
  if(g15E4SelfPid) {   // etapa 8: dono do envio (o submit roda na thread do app; 0 = kernel)
   const int p=reinterpret_cast<int (*)()>(g15E4SelfPid)();
@@ -5707,6 +5809,7 @@ static void g15E4Census() {
  g15SLEmDump();
  IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70GcIdle",g15GcIdleSt,sizeof(g15GcIdleSt));   // v8h8
  IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70Tab",g15E4Tab2,sizeof(g15E4Tab2));
+ g15LcPublish();   // v8h32
 }
 extern "C" void g15E7FreeThunk();
 __asm__(
@@ -7273,6 +7376,7 @@ template<class R> static void g15HrSnap(R r,const uint32_t *ccid) {
   s[56+2*i]=o.id|(static_cast<uint32_t>(o.cls)<<16)|(static_cast<uint32_t>(o.st)<<24); s[57+2*i]=o.pid; break;
  }
  s[60]=g15E4Ev[4]; s[61]=g15E4Ev[0]; s[62]=g15E7[8];
+ if(g15HrN==1)g15LcHangSnap(s[56]&0xFFFF);   // v8h32: imagem original do contexto travado (1a trava)
  { // v8h30: extras da pesquisa (STATE_ACK_DEBUG, CS_DEBUG_MODE2, CSB ptr/buf, SQ, MSG_IDLE_CS, GAM_DONE, MI_MODE, RING_MODE)
   uint32_t *x=g15HrX[g15HrN>1?1:0]; bzero(x,32*4);
   static const uint32_t xo[12] {0x20BC,0x20D8,0x23A0,0x2510,0x2514,0x8000,0xCF68,0x209C,0x229C,0x20EC,0x2234,0x2238};
@@ -7621,6 +7725,8 @@ static void g15E7Fire(thread_call_param_t,thread_call_param_t) {
  g15E8Signal();   // etapa 8: stamps concluidos (desregistro, banimento) avisados a Apple, fora da trava
  if(g15HrN)IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70HangRegs",g15Hr,sizeof(g15Hr));   // v8h9
  if(g15HrN)IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70HangX",g15HrX,sizeof(g15HrX));   // v8h30
+ if(g15LcSt[10])IORegistryEntry::getRegistryRoot()->setProperty("G15LrcHang",g15LcHang,sizeof(g15LcHang));   // v8h32
+ g15LcPublish();
  if(g15HrN)IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70HangCtx",g15HrC,sizeof(g15HrC));   // v8h10
  if(g15HrN)IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70HangRing",g15HrR,sizeof(g15HrR));   // v8h16
  if(g15HrN)IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70HangTicket",g15HrT,sizeof(g15HrT));   // v8h18
