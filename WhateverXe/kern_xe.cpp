@@ -4758,6 +4758,15 @@ static uint64_t g15E3Action(void *,const uint32_t *a,uint32_t n,int,uint32_t *re
  if(resp)*resp=0;
  return 1;
 }
+// G15 GuC 70 v8h24 (03/12): hwlrca com CTX_DESC_FORCE_RESTORE (bit 2), como o i915 (lrc_update_regs devolve
+// lrc_descriptor | CTX_DESC_FORCE_RESTORE e guc_lrc_desc_v70 usa ce->lrc.lrca). Sem lite restore: o vol14 do TGL tem trava do CS
+// na transicao ativo->ocioso com lite restore pendente + preempcao para outro contexto. -wex-g15-guc70-nofr tira.
+static int g15ForceRestore=-1; static uint32_t g15FrN=0;
+static inline uint32_t g15HwLrca(uint32_t d0) {
+ if(g15ForceRestore<0)g15ForceRestore=checkKernelArgument("-wex-g15-guc70-nofr")?0:1;
+ if(!g15ForceRestore)return d0;
+ __atomic_add_fetch(&g15FrN,1,__ATOMIC_RELAXED); return d0|4U;
+}
 // 1o submitWorkItem(this, ukId, SGfxContextDescriptor&, IGHwCsType, r8, r9, tail): descritor dw0 = LRCA GGTT | flags
 // (o hwlrca do i915 tambem e o dw baixo do descritor), dw1 bits 31:29 = classe do HW. Classe GuC pela tabela da Apple
 // (getUkEngineClassForHwCsType: RCS 0, CCS 4, BCS 3, VCS 1, ?, VECS 2). Mascara logica 1 (instancia 0 de cada classe).
@@ -4769,7 +4778,7 @@ __attribute__((noreturn,noinline)) static void g15E3Submit(void *,uint32_t uk,co
  auto r=[&](uint32_t a){return m?*reinterpret_cast<volatile uint32_t *>(m+a):0xDEADBEEFU;};
  const uint32_t s0=r(0xC000);
  uint32_t rr[4] {}, rp[4] {}, rd[4] {}, sr=0, sp=0, sd=0, ur=0, up=0, ud=0, ue=0, evAt=0;
- const uint32_t reg[12] {0x4502,1,id,gc,1,0,0,0,0,0,d0,0};   // REGISTER_CONTEXT: flags KMD, idx, classe, mascara, wq 0, hwlrca
+ const uint32_t reg[12] {0x4502,1,id,gc,1,0,0,0,0,0,g15HwLrca(d0),0};   // REGISTER_CONTEXT: flags KMD, idx, classe, mascara, wq 0, hwlrca
  sr=g15Ct70Send(reg,12,rr,ur);
  // politicas do i915 (guc_context_policy_init_v70): prioridade KMD_NORMAL 2, quantum 1 ms, preempcao 640 ms, slpc 0
  uint32_t pol[10] {0x100B,id,(0x2003U<<16)|1,2,(0x2001U<<16)|1,g15E6Pol(0),(0x2002U<<16)|1,g15E6Pol(1),(0x2005U<<16)|1,0};
@@ -5165,10 +5174,10 @@ static int g15PsmiSysctl SYSCTL_HANDLER_ARGS {
  if(g15MocsN && !g15MocsPub){g15MocsPub=true;IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70Mocs",g15Mocs,sizeof(g15Mocs));}   // v8h18
  char t[448];
  snprintf(t,sizeof(t),"on %d | aplicado %u | conferido %u | perdido %u | 0x2050 %08x | ack %08x | img %u/%u/%u ult %08x"
-  " | eng %d x%u mode %x/%x/%x/%x hwstam %x/%x/%x/%x | semctxbb %d vazio %d ptr %08x | 2580 %d | gsync %d x%u/%u %08x",
+  " | eng %d x%u mode %x/%x/%x/%x hwstam %x/%x/%x/%x | semctxbb %d vazio %d ptr %08x | 2580 %d | gsync %d x%u/%u %08x | fr %d n %u",
   g15PsmiOn,g15PsmiN[0],g15PsmiN[1],g15PsmiN[2],g15PsmiN[3],g15PsmiN[4],g15PsmiI[0],g15PsmiI[1],g15PsmiI[2],g15PsmiI[3],
   g15EngOn,g15EngRb[8],g15EngRb[0],g15EngRb[1],g15EngRb[2],g15EngRb[3],g15EngRb[4],g15EngRb[5],g15EngRb[6],g15EngRb[7],
-  (int)g15NoCtxBB,(int)g15CtxBBVazio,__atomic_load_n(&tglCPSCounts[3],__ATOMIC_RELAXED),(int)g15Cs2580,g15GsyOn,g15GsyG[0],g15GsyG[1],g15GsyG[2]);
+  (int)g15NoCtxBB,(int)g15CtxBBVazio,__atomic_load_n(&tglCPSCounts[3],__ATOMIC_RELAXED),(int)g15Cs2580,g15GsyOn,g15GsyG[0],g15GsyG[1],g15GsyG[2],g15ForceRestore,g15FrN);
  return sysctl_handle_string(oidp,t,0,req);
 }
 SYSCTL_PROC(_debug,OID_AUTO,g15g70psmi_info,CTLTYPE_STRING|CTLFLAG_RD|CTLFLAG_LOCKED,nullptr,0,g15PsmiSysctl,"A","");
@@ -5231,7 +5240,7 @@ static void g15E4Run(G15E4Ctx *e,uint32_t tail) {
  auto &s=g15E4St; const uint32_t gc=e->cls, d0=e->d0;
  if(e->st==5) {   // novo, ou vindo de antes de uma recarga do GuC (etapa 7)
   // REGISTER_CONTEXT: flags KMD, idx, classe, mascara logica 1, wq 0, hwlrca = dw0 do descritor
-  const uint32_t reg[12] {0x4502,1,e->id,gc,1,0,0,0,0,0,d0,0};
+  const uint32_t reg[12] {0x4502,1,e->id,gc,1,0,0,0,0,0,g15HwLrca(d0),0};
   if(g15SLOn())g15SLAdd(13,0xFF,gc,d0,e->id,e->pid,0);   // v8e
   g15E4Send(reg,12);
   // politicas do i915 (guc_context_policy_init_v70): prioridade KMD_NORMAL 2, quantum 1 ms, preempcao 640 ms, slpc 0
@@ -7266,7 +7275,7 @@ static bool g15E7Full() {
    if(g || run)g15E7Fix(&e,h,g);
    if(ban){g15V8Skip(&e,h,e.cpu[0x101C/4]);++g15V8C[7];}   // v8: banido volta como NOP + stamps
    if((h&0x1FFFFC)==(e.cpu[0x101C/4]&0x1FFFF8))continue;   // sem trabalho: registra no proximo envio
-   const uint32_t reg[12] {0x4502,1,e.id,e.cls,1,0,0,0,0,0,e.d0,0};
+   const uint32_t reg[12] {0x4502,1,e.id,e.cls,1,0,0,0,0,0,g15HwLrca(e.d0),0};
    g15E4Send(reg,12);
    uint32_t pol[10] {0x100B,e.id,(0x2003U<<16)|1,2,(0x2001U<<16)|1,g15E6Pol(0),(0x2002U<<16)|1,g15E6Pol(1),(0x2005U<<16)|1,0};
    g15E4Send(pol,10);
@@ -7292,7 +7301,7 @@ static void g15E8Resync() {
   if(g15E8IsBanned(&e)){if(!g15V8()){g15E8Discard(&e);continue;} g15E7Flush(e.cpu+0x1000/4,0x40);
    g15V8Skip(&e,e.cpu[0x1014/4],e.cpu[0x101C/4]);++g15V8C[7];}
   if(!g15E8Pending(&e))continue;
-  const uint32_t reg[12] {0x4502,1,e.id,e.cls,1,0,0,0,0,0,e.d0,0};
+  const uint32_t reg[12] {0x4502,1,e.id,e.cls,1,0,0,0,0,0,g15HwLrca(e.d0),0};
   g15E4Send(reg,12);
   uint32_t pol[10] {0x100B,e.id,(0x2003U<<16)|1,2,(0x2001U<<16)|1,g15E6Pol(0),(0x2002U<<16)|1,g15E6Pol(1),(0x2005U<<16)|1,0};
   g15E4Send(pol,10);
