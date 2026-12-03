@@ -5074,13 +5074,25 @@ SYSCTL_PROC(_debug,OID_AUTO,g15g70synsw_info,CTLTYPE_STRING|CTLFLAG_RD|CTLFLAG_L
 // -wex-g15-guc70-nopsmi desliga. debug.g15g70psmi_info = on/aplicado/conferido/perdido/ultimo valor lido.
 static int g15PsmiOn=-1; static bool g15PsmiOk {}; static uint32_t g15PsmiN[5] {};
 static uint32_t g15Mocs[112] {}; static uint32_t g15MocsN {}; static bool g15MocsPub {};   // v8h18
+static int g15EngOn=-1; static uint32_t g15EngRb[9] {};   // v8h19: 0-3 RING_MODE lido, 4-7 HWSTAM lido (RCS BCS VCS VECS), 8 aplicacoes
 static void g15PsmiApply(bool check) {
  if(g15PsmiOn<0)g15PsmiOn=checkKernelArgument("-wex-g15-guc70-nopsmi")?0:1;
  auto m=g15HangMmio; if(!g15PsmiOn || !m)return;
  auto r=[&](uint32_t a){return *reinterpret_cast<volatile uint32_t *>(m+a);};
  auto w=[&](uint32_t a,uint32_t v){*reinterpret_cast<volatile uint32_t *>(m+a)=v;};
- w(0xA278,0x00400040);
- for(int i=0;i<500 && !(r(0xD84)&0x40);++i)IODelay(10);
+ static const uint32_t fwr[4] {0xA188,0xA278,0xA540,0xA560}, fwa[4] {0x130044,0xD84,0xD50,0xD70};
+ for(auto f:fwr)w(f,0x00400040);
+ for(int k=0;k<4;++k)for(int i=0;i<500 && !(r(fwa[k])&0x40);++i)IODelay(10);
+ if(!check) {   // v8h19: como o i915/Xe com GuC (start_engine / intel_engine_set_hwsp_writemask) em cada carga do GuC
+  if(g15EngOn<0){g15EngOn=(checkKernelArgument("-wex-g15-guc70-noringmode")?0:1)|(checkKernelArgument("-wex-g15-guc70-nohwstam")?0:2);}
+  static const uint32_t eb[4] {0x2000,0x22000,0x1C0000,0x1C8000};
+  for(int i=0;i<4;++i) {
+   if(g15EngOn&1)w(eb[i]+0x29C,0x00080008U);   // RING_MODE: GEN11_GFX_DISABLE_LEGACY_MODE (mascarado)
+   if(g15EngOn&2)w(eb[i]+0x98,0xFFFFFFFFU);    // HWSTAM: nenhuma escrita de interrupcao na pagina de status
+   g15EngRb[i]=r(eb[i]+0x29C); g15EngRb[4+i]=r(eb[i]+0x98);
+  }
+  ++g15EngRb[8]; g15MocsN=0; g15MocsPub=false;   // refaz a foto com os valores novos
+ }
  uint32_t v=r(0x2050);
  if(check){++g15PsmiN[1]; if((v&0x1080)!=0x1080)++g15PsmiN[2];}
  if((v&0x1080)!=0x1080){w(0x2050,0x10801080U); v=r(0x2050); ++g15PsmiN[0];}
@@ -5093,7 +5105,7 @@ static void g15PsmiApply(bool check) {
   g15Mocs[108]=r(0x4030); g15Mocs[109]=r(0xD84); g15Mocs[110]=r(0x2050); g15Mocs[111]=r(0x9800);
   g15MocsN=1;
  }
- w(0xA278,0x00400000);
+ for(auto f:fwr)w(f,0x00400000);
  g15PsmiOk=(v&0x1080)==0x1080;
 }
 // Imagem do contexto: o PRM TGL vol. 8 lista RC_PSMI_CONTROL (0x50) no estado salvo do CS; se a imagem da Apple tiver o par
@@ -5122,9 +5134,11 @@ static void g15PsmiImg(volatile uint32_t *lrc) {
 static int g15PsmiSysctl SYSCTL_HANDLER_ARGS {
  (void)arg1;(void)arg2;
  if(g15MocsN && !g15MocsPub){g15MocsPub=true;IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70Mocs",g15Mocs,sizeof(g15Mocs));}   // v8h18
- char t[192];
- snprintf(t,sizeof(t),"on %d | aplicado %u | conferido %u | perdido %u | 0x2050 %08x | ack %08x | img %u/%u/%u ult %08x",
-  g15PsmiOn,g15PsmiN[0],g15PsmiN[1],g15PsmiN[2],g15PsmiN[3],g15PsmiN[4],g15PsmiI[0],g15PsmiI[1],g15PsmiI[2],g15PsmiI[3]);
+ char t[320];
+ snprintf(t,sizeof(t),"on %d | aplicado %u | conferido %u | perdido %u | 0x2050 %08x | ack %08x | img %u/%u/%u ult %08x"
+  " | eng %d x%u mode %x/%x/%x/%x hwstam %x/%x/%x/%x",
+  g15PsmiOn,g15PsmiN[0],g15PsmiN[1],g15PsmiN[2],g15PsmiN[3],g15PsmiN[4],g15PsmiI[0],g15PsmiI[1],g15PsmiI[2],g15PsmiI[3],
+  g15EngOn,g15EngRb[8],g15EngRb[0],g15EngRb[1],g15EngRb[2],g15EngRb[3],g15EngRb[4],g15EngRb[5],g15EngRb[6],g15EngRb[7]);
  return sysctl_handle_string(oidp,t,0,req);
 }
 SYSCTL_PROC(_debug,OID_AUTO,g15g70psmi_info,CTLTYPE_STRING|CTLFLAG_RD|CTLFLAG_LOCKED,nullptr,0,g15PsmiSysctl,"A","");
@@ -7104,6 +7118,7 @@ static G15E7Snap g15E7Snaps[320] {};
 static uint8_t g15E7G[g15E4TabN] {};
 static bool g15E7Full() {
  auto m=g15HangMmio; if(!m)return false;
+ g15PsmiOk=false;   // v8h17/v8h19: o GDRST zera PSMI, RING_MODE e HWSTAM; reaplica no 1o envio depois
  auto r=[&](uint32_t a){return *reinterpret_cast<volatile uint32_t *>(m+a);};
  auto w=[&](uint32_t a,uint32_t v){*reinterpret_cast<volatile uint32_t *>(m+a)=v;};
  uint64_t t0=0; absolutetime_to_nanoseconds(mach_absolute_time(),&t0);
