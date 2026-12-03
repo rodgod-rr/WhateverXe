@@ -6882,7 +6882,28 @@ template<typename R> static void g15SemWSnap(int i,uint32_t b,uint32_t head,cons
 // CTX_TIMESTAMP; 46 SC_INSTDONE 47/48 SC_INSTDONE_EXTRA/2 49 SAMPLER_INSTDONE 50 ROW_INSTDONE 51 0xCEC4 52 0xCEB8
 // 53 0xCEBC 54 RC_STATE 55 ack forcewake GT; 56/57 RCS id|cls<<16|st<<24, pid; 58/59 BCS; 60 ENGINE_FAILURE vistos
 // 61 G2H vistos 62 ultimo classe<<8|inst. Decodificar com tools/macos-guc70-hangregs.py.
-static uint32_t g15Hr[2][64] {}; static uint32_t g15HrN {}; static uint32_t g15HrC[2][4][128] {};   // v8h10
+static uint32_t g15Hr[2][64] {}; static uint32_t g15HrN {}; static uint32_t g15HrB[2][2][64] {}, g15HrBh[2][2][4] {};   // v8h12
+// v8h12 (02/12): o motor trava dentro de um batch GGTT (BBSTATE 0, BBADDR 0x40xxxxxx nas 4 fotos), perto do
+// BB_PER_CTX_PTR da imagem (0x402b1005). Copia 64 dw pela GGTT: PTE em BAR0+8 MB + (endereco >> 9), pagina fisica mapeada
+// so para leitura. G15Guc70HangBb = 2 recuperacoes x 2 trechos (0 em volta do BBADDR do RCS, 1 o batch por contexto) x
+// 64 u32; G15Guc70HangBbH = 2 x 2 x [endereco GGTT, PTE lo, PTE hi, estado (0 ok | deslocamento << 16; 1 PTE invalida,
+// 2/3 sem mapa)].
+static void g15GgttCopy(uint32_t ga,uint32_t *out,uint32_t *h) {
+ bzero(out,64*4); h[0]=ga; h[1]=h[2]=0; h[3]=4;
+ auto m=g15HangMmio; if(!m || !ga)return;
+ const uint64_t pte=*reinterpret_cast<volatile uint64_t *>(m+0x800000+(static_cast<uint64_t>(ga&~0xFFFU)>>9));
+ h[1]=static_cast<uint32_t>(pte); h[2]=static_cast<uint32_t>(pte>>32);
+ if(!(pte&1)){h[3]=1;return;}
+ auto md=IOMemoryDescriptor::withPhysicalAddress(static_cast<IOPhysicalAddress>(pte&0x7FFFFFF000ULL),4096,kIODirectionIn);
+ if(!md){h[3]=2;return;}
+ auto mp=md->createMappingInTask(kernel_task,0,kIOMapAnywhere|kIOMapReadOnly);
+ if(!mp){md->release();h[3]=3;return;}
+ auto va=reinterpret_cast<const volatile uint32_t *>(mp->getVirtualAddress());
+ uint32_t off=ga&0xFFC; off=off>=0x80?off-0x80:0; if(off>4096-64*4)off=4096-64*4;
+ for(int i=0;i<64;++i)out[i]=va[off/4+i];
+ h[3]=off<<16;
+ mp->release(); md->release();
+} static uint32_t g15HrC[2][4][128] {};   // v8h10
 template<class R> static void g15HrSnap(R r,const uint32_t *ccid) {
  uint32_t *s=g15Hr[g15HrN?1:0]; bzero(s,64*4); ++g15HrN;
  uint64_t now=0; absolutetime_to_nanoseconds(mach_absolute_time(),&now);
@@ -6923,6 +6944,12 @@ template<class R> static void g15HrSnap(R r,const uint32_t *ccid) {
   g15E7Flush(o.cpu+0x1000/4,0x40);
   if((o.cpu[0x1014/4]&0x1FFFFC)!=(o.cpu[0x101C/4]&0x1FFFF8))put(o,false);
  }
+ // v8h12: batch GGTT em que o RCS esta (BBADDR = s[4+11]) e o batch por contexto (0x21C0 na imagem do 1o fotografado)
+ const int bi=g15HrN>1?1:0;
+ g15GgttCopy(s[4+11]&~3U,g15HrB[bi][0],g15HrBh[bi][0]);
+ uint32_t pc=0;
+ for(int j=24;j+1<104 && !pc;++j)if(c[0][j]==0x21C0)pc=c[0][j+1]&~0xFFFU;
+ g15GgttCopy(pc,g15HrB[bi][1],g15HrBh[bi][1]);
 }
 struct G15E7Snap {uint32_t off,val;bool masked;};
 static G15E7Snap g15E7Snaps[320] {};
@@ -7216,6 +7243,7 @@ static void g15E7Fire(thread_call_param_t,thread_call_param_t) {
  g15E8Signal();   // etapa 8: stamps concluidos (desregistro, banimento) avisados a Apple, fora da trava
  if(g15HrN)IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70HangRegs",g15Hr,sizeof(g15Hr));   // v8h9
  if(g15HrN)IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70HangCtx",g15HrC,sizeof(g15HrC));   // v8h10
+ if(g15HrN){IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70HangBb",g15HrB,sizeof(g15HrB));IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70HangBbH",g15HrBh,sizeof(g15HrBh));}   // v8h12
  IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70E7",g15E7,sizeof(g15E7));
  IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70E8",g15E8,sizeof(g15E8));IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70V8",g15V8C,sizeof(g15V8C));
 }
