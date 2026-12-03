@@ -5131,7 +5131,15 @@ static uint32_t g15E4DetachN {};
 // parado (recuperacao) = ocupado ate a recarga. Lock ocupado = ocupado (o coletor tenta de novo em 1 s).
 // G15Guc70GcIdle: chamadas, ociosos, ocupados (LRC andando), ocupados (retido), lock/GuC parado.
 // -wex-g15-guc70-nogcidle volta ao original.
-static uint32_t g15GcIdleSt[5] {};
+// v8h14 (02/12): tambem ocupado enquanto o contexto ainda esta CARREGADO no motor (RING_START do motor = o da imagem e a
+// fila de execucao valida, EXECLIST_STATUS bit 3). Provado na v8h13 (Galeria 141 s): o GuC parou de responder esperando o
+// MODE_DONE do desligamento (MODE_SET 0, g15E4Drop) do contexto 227, que estava no RCS com o anel terminado; EXECLIST do
+// RCS = Pending Load + Preempt to Idle Pending + Two Pending Loads (PRM): o preempt-to-idle de um contexto residente com
+// uma carga nova chegando trava o motor e o reset nao fica pronto (engfail). E o papel do campo do firmware 33 que o
+// isKmdContextIdle lia, e do i915: o contexto so e solto depois que o motor troca para outro (barreira do motor no
+// intel_context_unpin). G15Guc70GcIdle[5] = ocupados por estarem no motor. -wex-g15-guc70-noresid desliga.
+static uint32_t g15GcIdleSt[6] {};
+static int g15GcResid=-1;
 static bool g15GcIdle(void *,const uint8_t *hc) {
  ++g15GcIdleSt[0];
  if(g15E7Dead || !g15E4Lock || !IOLockTryLock(g15E4Lock)){++g15GcIdleSt[4];return false;}
@@ -5142,6 +5150,15 @@ static bool g15GcIdle(void *,const uint8_t *hc) {
    else if(e->cpu) {
     g15Clf(e->cpu+0x1000/4); __asm__ volatile("mfence":::"memory");
     if((e->cpu[0x1014/4]&0x1FFFFC)!=(e->cpu[0x101C/4]&0x1FFFF8)){idle=false;++g15GcIdleSt[2];}
+    else {   // v8h14: ainda no motor?
+     if(g15GcResid<0)g15GcResid=checkKernelArgument("-wex-g15-guc70-noresid")?0:1;
+     static const uint32_t eb[4] {0x2000,0x1C0000,0x1C8000,0x22000};   // classe GuC -> base do motor
+     if(g15GcResid && g15HangMmio) {
+      auto r=[&](uint32_t o){return *reinterpret_cast<volatile uint32_t *>(g15HangMmio+o);};
+      const uint32_t b=eb[e->cls&3], rs=e->cpu[0x1024/4]&~0xFFFU;
+      if(rs && (r(b+0x38)&~0xFFFU)==rs && (r(b+0x234)&8)){idle=false;++g15GcIdleSt[5];}
+     }
+    }
    }
   }
  }
