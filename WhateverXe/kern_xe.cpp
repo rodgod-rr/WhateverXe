@@ -5970,6 +5970,7 @@ static uint32_t g15E6Regset(G15GucMmioReg70 *out,uint32_t base,bool rcs,uint32_t
   if(n<80)t[n++]={off,0,(masked?1U:0U)|(mcr?steer:0U),0};
  };
  add(base+0x29C,true,false); add(base+0x80,false,false); add(base+0xA8,false,false);
+ add(base+0x98,false,false);                                // v8h19: RING_HWSTAM (Xe engine_sr, vai ao regset do GuC)
  add(base+0xC4,true,true);                                   // RING_CMD_CCTL (engine_fake_wa_init, Gen12+)
  if(rcs) {
   add(0x20EC,true,true); add(0xE4F4,true,true); add(0x20A0,false,true); add(0xE18C,true,true);
