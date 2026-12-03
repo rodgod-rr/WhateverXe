@@ -5031,7 +5031,9 @@ static int g15DropRsSysctl SYSCTL_HANDLER_ARGS {
  return sysctl_handle_string(oidp,t,0,req);
 }
 SYSCTL_PROC(_debug,OID_AUTO,g15g70resid_info,CTLTYPE_STRING|CTLFLAG_RD|CTLFLAG_LOCKED,nullptr,0,g15DropRsSysctl,"A","");
+static void g15InhDrop(uint64_t key);   // v8h34
 static void g15E4Drop(G15E4Ctx *e,bool stamp=true) {
+ if(e)g15InhDrop(e->hc);   // v8h34
  g15V8hDropOne(e,stamp);   // v8h: so o retido DESTE contexto volta a LRC (sem ligar); os outros seguem retidos
  const uint32_t id=e->id; g15E4DropCur=e;   // v8h13
  if(e->st!=5 && !g15E7Dead) {   // etapa 7: st 5 = nao registrado no GuC atual (depois da recarga)
@@ -5367,6 +5369,61 @@ static void g15AuxFix(volatile uint32_t *lrc) {
  __asm__ volatile("mfence":::"memory"); g15E7Flush(x,0x400); __asm__ volatile("mfence":::"memory");
  ++g15LcSt[14];
 }
+// G15 GuC 70 v8h34 (03/12): a parte de render do modelo de contexto da Apple nao e a do Gen12 (v8h33: SO_BUFFER no lugar
+// do SO_DECL_LIST, ~25 comandos 3D zerados, PIPELINE_SELECT diferente). O i915, quando nao tem imagem salva pelo HW,
+// carrega o contexto com CTX_CTRL_ENGINE_CTX_RESTORE_INHIBIT (CTX_CONTROL bit 0): o HW nao restaura o contexto do motor
+// (so o do anel: anel, PDPs, BB por contexto). Aqui: no 1o envio de cada contexto novo do RCS, liga o bit na imagem; nos
+// envios seguintes, assim que o head salvo muda (o HW salvou a imagem dele), desliga o bit (0x00010000). Se o bit voltar
+// ligado num contexto ja liberado, desliga de novo e conta. -wex-g15-guc70-noinhibit desliga.
+// g15InhSt: 0 ligados, 1 liberados (bit desligado depois do save), 2 religados achados (bit voltou), 3 tabela cheia,
+// 4 CTX_CONTROL fora do lugar (nao mexe), 5 pendentes agora, 6 envios checados de contextos liberados
+static constexpr uint32_t g15InhN=128;
+struct G15InhE {uint64_t key; uint32_t head0;};
+static G15InhE g15InhP[g15InhN] {};
+static uint32_t g15InhSt[8] {};
+static int g15InhOn=-1;
+static bool g15InhCtl(volatile uint32_t *lrc) {   // CTX_CONTROL no dw 3 do estado (LRI do i915/gen12: dw 2 = 0x2244)
+ volatile uint32_t *x=lrc+0x1000/4;
+ return x[2]==0x2244;
+}
+static void g15InhNew(uint64_t key,volatile uint32_t *lrc) {
+ if(g15InhOn<0)g15InhOn=checkKernelArgument("-wex-g15-guc70-noinhibit")?0:1;
+ if(!g15InhOn)return;
+ volatile uint32_t *x=lrc+0x1000/4;
+ g15E7Flush(x,0x40); __asm__ volatile("mfence":::"memory");
+ if(!g15InhCtl(lrc)){++g15InhSt[4];return;}
+ G15InhE *p=nullptr;
+ for(auto &q:g15InhP)if(q.key==key){p=&q;break;}
+ if(!p)for(auto &q:g15InhP)if(!q.key){p=&q;break;}
+ if(!p){++g15InhSt[3];return;}
+ x[3]=x[3]|0x00010001U;
+ __asm__ volatile("mfence":::"memory"); g15E7Flush(x,0x40); __asm__ volatile("mfence":::"memory");
+ p->key=key; p->head0=lrc[0x1014/4]; ++g15InhSt[0]; ++g15InhSt[5];
+}
+static void g15InhSeen(uint64_t key,volatile uint32_t *lrc) {
+ if(g15InhOn<=0)return;
+ volatile uint32_t *x=lrc+0x1000/4;
+ g15E7Flush(x,0x40); __asm__ volatile("mfence":::"memory");
+ if(!g15InhCtl(lrc))return;
+ for(auto &q:g15InhP)if(q.key==key) {
+  if(lrc[0x1014/4]==q.head0)return;   // o HW ainda nao salvou: o bit fica
+  x[3]=(x[3]&~1U)|0x00010000U;
+  __asm__ volatile("mfence":::"memory"); g15E7Flush(x,0x40); __asm__ volatile("mfence":::"memory");
+  q.key=0; ++g15InhSt[1]; if(g15InhSt[5])--g15InhSt[5];
+  return;
+ }
+ ++g15InhSt[6];
+ if(x[3]&1U){x[3]=(x[3]&~1U)|0x00010000U; __asm__ volatile("mfence":::"memory"); g15E7Flush(x,0x40); ++g15InhSt[2];}
+}
+static void g15InhDrop(uint64_t key) {for(auto &q:g15InhP)if(q.key==key){q.key=0;if(g15InhSt[5])--g15InhSt[5];}}
+static int g15InhInfoSysctl SYSCTL_HANDLER_ARGS {
+ (void)arg1;(void)arg2;
+ char t[160];
+ snprintf(t,sizeof(t),"on %d | ligados %u | liberados %u | religados %u | cheia %u | fora %u | pendentes %u | checados %u",
+  g15InhOn,g15InhSt[0],g15InhSt[1],g15InhSt[2],g15InhSt[3],g15InhSt[4],g15InhSt[5],g15InhSt[6]);
+ return sysctl_handle_string(oidp,t,0,req);
+}
+SYSCTL_PROC(_debug,OID_AUTO,g15g70inh_info,CTLTYPE_STRING|CTLFLAG_RD|CTLFLAG_LOCKED,nullptr,0,g15InhInfoSysctl,"A","");
 static void g15EirCheck(uint32_t id,uint32_t pid,uint32_t d0,uint32_t tail) {
  if(g15LcEirOn<0)g15LcEirOn=checkKernelArgument("-wex-g15-guc70-noeir")?0:1;
  if(!g15LcEirOn || !g15Psr.ctl || !g15Psr.rd)return;
@@ -5454,11 +5511,13 @@ static uint64_t g15E4Submit(void *,uint32_t uk,const uint32_t *desc,uint32_t cs,
   e->lrc=d0>>12; e->id=id; e->cls=static_cast<uint8_t>(gc); e->st=5;
   if(gc==0 && lsz>=0x1000+g15LcW*4)g15LcNew(key,lrc,id);   // v8h32: antes de qualquer ajuste nosso
   if(gc==0)g15AuxFix(lrc);   // v8h33
+  if(gc==0)g15InhNew(key,lrc);   // v8h34
   if(gc==0)g15PsmiImg(lrc);   // v8h17
   ++s[1]; if(++s[7]>s[8])s[8]=s[7];
   e->cpu=lrc; g15ClfCtx(e,lrc,lsz,true,0,0);   // v8h27: imagem e anel inteiros no 1o envio
  }
  else if(gc==0 && lsz>=0x1000+g15LcW*4)g15LcCheck(key,lrc);   // v8h32
+ if(e && e->st!=5 && gc==0)g15InhSeen(key,lrc);   // v8h34 (contexto ja enviado antes)
  s[12]=e->id; g15E4LastHc=key; g15E4LastLrc=lrc; e->cpu=lrc; e->d0=d0;
  if(g15E4SelfPid) {   // etapa 8: dono do envio (o submit roda na thread do app; 0 = kernel)
   const int p=reinterpret_cast<int (*)()>(g15E4SelfPid)();
@@ -9289,7 +9348,7 @@ bool XE::xelpInstallHostRPS(KernelPatcher &patcher,size_t index,mach_vm_address_
     if(ready) {   // G15 #176: governador pela atividade (ligado por padrao)
         char arg[8];
         if(PE_parse_boot_argn("-wex-g15-gtgov-off",arg,sizeof(arg)))g15GtGov=0;
-        sysctl_register_oid(&sysctl__debug_g15gtgov);sysctl_register_oid(&sysctl__debug_g15gtgov_info);sysctl_register_oid(&sysctl__debug_g15g70synsw);sysctl_register_oid(&sysctl__debug_g15g70synsw_info);sysctl_register_oid(&sysctl__debug_g15g70arb_info);sysctl_register_oid(&sysctl__debug_g15g70resid_info);sysctl_register_oid(&sysctl__debug_g15g70psmi_info);
+        sysctl_register_oid(&sysctl__debug_g15gtgov);sysctl_register_oid(&sysctl__debug_g15gtgov_info);sysctl_register_oid(&sysctl__debug_g15g70synsw);sysctl_register_oid(&sysctl__debug_g15g70synsw_info);sysctl_register_oid(&sysctl__debug_g15g70arb_info);sysctl_register_oid(&sysctl__debug_g15g70inh_info);sysctl_register_oid(&sysctl__debug_g15g70resid_info);sysctl_register_oid(&sysctl__debug_g15g70psmi_info);
     }
     return ready;
 }
