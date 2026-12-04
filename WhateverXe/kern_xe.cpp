@@ -4565,6 +4565,26 @@ static uint32_t g15SlpcSt[16] {};
 static int g15GucRcOn=-1;
 static bool g15GucRc() {if(g15GucRcOn<0)g15GucRcOn=g15Slpc() && checkKernelArgument("-wex-g15-guc70-gucrc")?1:0;return g15GucRcOn;}
 static uint32_t g15GucRcSt[8] {};
+// Teto de 1200 MHz (04/12): PG_ENABLE 0xA210 = 0 no macOS (render, media e VDBOX sempre ligados) e 0x0007FFFF no
+// Windows (com PG_HYST de media 0xA0C4 = 0x19). Suspeita: o pcode conta as unidades ligadas na estimativa de IccMax da
+// GT e limita por OTHER (bit 8 do GT_PERF_LIMIT_REASONS). Teste: sudo sysctl -w debug.g15pg=0x7FFFF (o vigia de 1 s grava
+// com forcewake e regrava se alguem mudar); -1 = para de mexer (fica o valor atual); -wex-g15-pg liga no boot.
+// debug.g15pg_info: alvo, A210 e A0C4 vistos, gravacoes, regravacoes.
+static int g15PgWant=-2; static uint32_t g15PgSt[5] {};
+static int g15PgGet() {if(g15PgWant==-2)g15PgWant=checkKernelArgument("-wex-g15-pg")?0x7FFFF:-1;return g15PgWant;}
+static int g15PgSysctl SYSCTL_HANDLER_ARGS {
+ (void)arg1;(void)arg2; int v=g15PgGet(); const int e=sysctl_handle_int(oidp,&v,0,req);
+ if(e || !req->newptr)return e;
+ if(v<-1 || v>0x7FFFF)return EINVAL;
+ g15PgWant=v; return 0;
+}
+SYSCTL_PROC(_debug,OID_AUTO,g15pg,CTLTYPE_INT|CTLFLAG_RW|CTLFLAG_LOCKED,nullptr,0,g15PgSysctl,"I","");
+static int g15PgInfoSysctl SYSCTL_HANDLER_ARGS {
+ (void)arg1;(void)arg2; char t[200];
+ snprintf(t,sizeof(t),"alvo %d | A210 %08x A0C4 %08x | gravacoes %u regravacoes %u voltas %u",g15PgGet(),g15PgSt[0],g15PgSt[1],g15PgSt[2],g15PgSt[3],g15PgSt[4]);
+ return sysctl_handle_string(oidp,t,0,req);
+}
+SYSCTL_PROC(_debug,OID_AUTO,g15pg_info,CTLTYPE_STRING|CTLFLAG_RD|CTLFLAG_LOCKED,nullptr,0,g15PgInfoSysctl,"A","");
 static uint32_t g15Ct70Send(const uint32_t *a,uint32_t n,uint32_t *resp,uint32_t &us);
 static void g15SlpcFlush() {
  for(uint32_t o=0;o<0x2000/4;o+=16)g15Clf(g15SlpcVa+o);
@@ -6210,6 +6230,16 @@ static void g15E6RpsFire(thread_call_param_t,thread_call_param_t) {
    if(g15GucRc() && g15GucRcSt[0]) {   // GuCRC: o host regravou HW_ENABLE/EI_MODE?
     auto &g=g15GucRcSt; const uint32_t v=r(0xA090); ++g[6]; g[7]=v;
     if(v&0x88000000U){++g[4]; g[5]=v; *reinterpret_cast<volatile uint32_t *>(m+0xA090)=v&~0x88000000U;}
+   }
+   {   // PG_ENABLE como o Windows (teste do teto de 1200)
+    const int w=g15PgGet(); const uint32_t v=r(0xA210); g15PgSt[0]=v; g15PgSt[1]=r(0xA0C4); ++g15PgSt[4];
+    if(w>=0) {
+     if(w && !g15PgSt[1]) *reinterpret_cast<volatile uint32_t *>(m+0xA0C4)=0x19;
+     if(v!=static_cast<uint32_t>(w)) {
+      static bool once=false; if(once)++g15PgSt[3]; once=true; ++g15PgSt[2];
+      *reinterpret_cast<volatile uint32_t *>(m+0xA210)=static_cast<uint32_t>(w);
+     }
+    }
    }
    *reinterpret_cast<volatile uint32_t *>(m+0xA188)=0x00200000;
   }
@@ -9859,7 +9889,7 @@ void XE::xelpLoadDisplayPool(IOService *provider) {
 // trocado e os sysctls sumiam).
 static void g15RegSysctls() {
  static bool done=false; if(done)return; done=true;
- g15Pl1Start(); sysctl_register_oid(&sysctl__debug_g15ocmbox);sysctl_register_oid(&sysctl__debug_g15ocmbox_info);sysctl_register_oid(&sysctl__debug_g15pcode_info);sysctl_register_oid(&sysctl__debug_g15msr_info);
+ g15Pl1Start(); sysctl_register_oid(&sysctl__debug_g15ocmbox);sysctl_register_oid(&sysctl__debug_g15ocmbox_info);sysctl_register_oid(&sysctl__debug_g15pcode_info);sysctl_register_oid(&sysctl__debug_g15msr_info);sysctl_register_oid(&sysctl__debug_g15pg);sysctl_register_oid(&sysctl__debug_g15pg_info);
  sysctl_register_oid(&sysctl__debug_g15gtgov);sysctl_register_oid(&sysctl__debug_g15g70slpc_info);sysctl_register_oid(&sysctl__debug_g15gtgov_info);sysctl_register_oid(&sysctl__debug_g15g70synsw);sysctl_register_oid(&sysctl__debug_g15g70synsw_info);sysctl_register_oid(&sysctl__debug_g15g70arb_info);sysctl_register_oid(&sysctl__debug_g15g70inh_info);sysctl_register_oid(&sysctl__debug_g15g70sba_info);sysctl_register_oid(&sysctl__debug_g15g70sba_dump);sysctl_register_oid(&sysctl__debug_g15g70fin_info);sysctl_register_oid(&sysctl__debug_g15g70resid_info);sysctl_register_oid(&sysctl__debug_g15g70psmi_info);
 }
 
