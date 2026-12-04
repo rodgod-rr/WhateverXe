@@ -4555,6 +4555,16 @@ static int g15SlpcOn=-1;
 static bool g15Slpc() {if(g15SlpcOn<0)g15SlpcOn=checkKernelArgument("-wex-g15-guc70-slpc")?1:0;return g15SlpcOn;}
 static volatile uint32_t *g15SlpcVa {}; static uint32_t g15SlpcG {};
 static uint32_t g15SlpcSt[16] {};
+// GuCRC (04/12, docs/GUC70-SLPC.md "Passo seguinte"): -wex-g15-guc70-gucrc (so junto com -wex-g15-guc70-slpc) passa a
+// entrada no RC6 ao firmware, como o Windows (RC_CONTROL 0x00040000) e o i915 (intel_guc_rc_is_wanted = Gen12 + SLPC;
+// gen11_rc6_enable sem HW_ENABLE b31 nem EI_MODE b27 com GuCRC). Depois do SLPC: RC_CONTROL 0xA090 &= ~(b31|b27) e
+// H2G SETUP_PC_GUCRC 0x3004 {GUCRC_FIRMWARE_CONTROL = 1} (intel_guc_rc.c). O host (Apple, initPMRegisters etc.) pode
+// regravar o 0xA090: a cada 1 s, com forcewake, se b31 ou b27 voltar, limpa de novo e conta (escritor ainda nao achado).
+// PG_ENABLE 0xA210 nao muda. g15GucRcSt: 0 subidas, 1 resp 0x3004, 2 A090 antes, 3 A090 depois, 4 regravacoes vistas,
+// 5 ultimo valor regravado, 6 conferencias, 7 A090 na ultima conferencia.
+static int g15GucRcOn=-1;
+static bool g15GucRc() {if(g15GucRcOn<0)g15GucRcOn=g15Slpc() && checkKernelArgument("-wex-g15-guc70-gucrc")?1:0;return g15GucRcOn;}
+static uint32_t g15GucRcSt[8] {};
 static uint32_t g15Ct70Send(const uint32_t *a,uint32_t n,uint32_t *resp,uint32_t &us);
 static void g15SlpcFlush() {
  for(uint32_t o=0;o<0x2000/4;o+=16)g15Clf(g15SlpcVa+o);
@@ -4602,17 +4612,31 @@ static void g15SlpcStart(volatile uint8_t *m) {
   *reinterpret_cast<volatile uint32_t *>(m+0xA168)=v&~0x200U; s[13]=r(0xA168);
   *reinterpret_cast<volatile uint32_t *>(m+0xA188)=0x00200000;
  }
+ if(g15GucRc()) {   // GuCRC: RC6 pelo firmware
+  auto &g=g15GucRcSt; ++g[0];
+  *reinterpret_cast<volatile uint32_t *>(m+0xA188)=0x00200020;
+  for(int i=0;i<500 && !(r(0x130044)&0x20);++i)IODelay(10);
+  const uint32_t v=r(0xA090); g[2]=v;
+  *reinterpret_cast<volatile uint32_t *>(m+0xA090)=v&~0x88000000U; g[3]=r(0xA090);
+  *reinterpret_cast<volatile uint32_t *>(m+0xA188)=0x00200000;
+  const uint32_t a[2] {0x3004,1}; uint32_t resp[4] {},us=0;
+  g15Trace(4,1,0x3004,1);
+  g[1]=g15Ct70Send(a,2,resp,us);
+  if((g[1]>>28)!=0xF)++s[7];
+ }
 }
 static int g15SlpcSysctl SYSCTL_HANDLER_ARGS {
  (void)arg1;(void)arg2;
  auto &s=g15SlpcSt; uint32_t st=s[1], tf=s[11];
  if(g15SlpcVa){g15Clf(g15SlpcVa);__asm__ volatile("mfence":::"memory");st=g15SlpcVa[1];}
  static const char *nm[6] {"NOT_RUNNING","INITIALIZING","RESETTING","RUNNING","SHUTTING_DOWN","ERROR"};
- char t[400];
+ char t[640];
  snprintf(t,sizeof(t),"on %d | resets %u | estado %u %s | us %u | size %u | resp reset %08x max %08x ieff %08x min %08x | "
-  "erros %u | rp0 %u rpn %u | task %08x freq max %u min %u MHz | pmintrmsk %08x -> %08x rearmes %u",
+  "erros %u | rp0 %u rpn %u | task %08x freq max %u min %u MHz | pmintrmsk %08x -> %08x rearmes %u | "
+  "gucrc %d subidas %u resp %08x a090 %08x -> %08x regravado %u (ult %08x) conf %u agora %08x",
   g15Slpc()?1:0,s[0],st,st<6?nm[st]:"?",s[2],s[15],s[3],s[4],s[5],s[6],s[7],s[8],s[9],s[10],(tf&0xFF)*50/3,((tf>>8)&0xFF)*50/3,
-  s[12],s[13],s[14]);
+  s[12],s[13],s[14],g15GucRc()?1:0,g15GucRcSt[0],g15GucRcSt[1],g15GucRcSt[2],g15GucRcSt[3],g15GucRcSt[4],g15GucRcSt[5],
+  g15GucRcSt[6],g15GucRcSt[7]);
  return sysctl_handle_string(oidp,t,0,req);
 }
 SYSCTL_PROC(_debug,OID_AUTO,g15g70slpc_info,CTLTYPE_STRING|CTLFLAG_RD|CTLFLAG_LOCKED,nullptr,0,g15SlpcSysctl,"A","");
@@ -6020,6 +6044,10 @@ static void g15E6RpsFire(thread_call_param_t,thread_call_param_t) {
    if(g15Slpc() && g15SlpcSt[1]==3 && !checkKernelArgument("-wex-g15-guc70-slpc-noarat")) {   // SLPC: ARAT continua desmascarado
     const uint32_t v=r(0xA168); g15SlpcSt[13]=v;
     if(v&0x200U){*reinterpret_cast<volatile uint32_t *>(m+0xA168)=v&~0x200U; ++g15SlpcSt[14];}
+   }
+   if(g15GucRc() && g15GucRcSt[0]) {   // GuCRC: o host regravou HW_ENABLE/EI_MODE?
+    auto &g=g15GucRcSt; const uint32_t v=r(0xA090); ++g[6]; g[7]=v;
+    if(v&0x88000000U){++g[4]; g[5]=v; *reinterpret_cast<volatile uint32_t *>(m+0xA090)=v&~0x88000000U;}
    }
    *reinterpret_cast<volatile uint32_t *>(m+0xA188)=0x00200000;
   }
