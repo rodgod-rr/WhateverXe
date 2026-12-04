@@ -5326,7 +5326,7 @@ static void g15FinWait(const G15E4Ctx *e) {
   }
   IODelay(5);
  }
- if(us)g15Trace(6,e->id,us,mesmo?1:0);   // v8h38
+ if(us)g15Trace(6,e->id|(static_cast<uint32_t>(e->cls)<<20),us,mesmo?1:0);   // v8h38
  if(us){++g15FinN[1]; if(us>=1000)++g15FinN[2]; if(us>g15FinN[3])g15FinN[3]=us; g15FinN[4]+=us; if(mesmo)++g15FinN[5];}
 }
 static int g15FinInfoSysctl SYSCTL_HANDLER_ARGS {
@@ -5734,7 +5734,7 @@ static uint64_t g15E4Submit(void *,uint32_t uk,const uint32_t *desc,uint32_t cs,
  if(g15V8HSt[5] && g15V8hHeld(e) && (g15E7Dead || (g15E8BanN && g15E8IsBanned(e))))g15V8hReleaseAll();   // v8h
  g15Clf(lrc+0x101C/4); __asm__ volatile("mfence":::"memory"); const uint32_t v8old=lrc[0x101C/4];   // v8: so o trecho novo
  const uint32_t v8from=g15V8hEnd(e);   // v8h: retido -> o trecho novo comeca no tail retido
- g15Trace(1,e->id,v8from,tail);   // v8h38
+ g15Trace(1,e->id|(static_cast<uint32_t>(e->cls)<<20),v8from,tail);   // v8h38
  g15SynSwFix(e,v8from,tail);   // v8h11
  g15PselFix(e,v8from,tail);    // v8h26
  g15ArbFix(e,v8from,tail);     // v8h31 (depois do Psel: ele procura o NOOP de alinhamento)
@@ -5746,7 +5746,7 @@ static uint64_t g15E4Submit(void *,uint32_t uk,const uint32_t *desc,uint32_t cs,
  // nem ao GuC ate o slot chegar (g15V8hPump). Fora: tarefa banida e GuC parado seguem o caminho antigo.
  if(g15V8hOn() && !g15E7Dead && !(g15E8BanN && g15E8IsBanned(e))) {
   g15V8hPump();
-  if(g15V8hTry(e,v8from,tail)){g15Trace(2,e->id,v8from,tail);IOLockUnlock(g15E4Lock);return 1;}
+  if(g15V8hTry(e,v8from,tail)){g15Trace(2,e->id|(static_cast<uint32_t>(e->cls)<<20),v8from,tail);IOLockUnlock(g15E4Lock);return 1;}
  }
  lrc[0x101C/4]=tail; g15Clf(lrc+0x101C/4); __asm__ volatile("mfence":::"memory");
  // Etapa 8: tarefa banida -> o trabalho e descartado aqui (head = tail) e o stamp concluido; nada vai ao GuC
@@ -7334,7 +7334,7 @@ static bool g15V8hTry(G15E4Ctx *e,uint32_t from,uint32_t tail) {
 static void g15V8hGo(G15E4Ctx *e,uint32_t t,uint64_t held) {
  auto lrc=e->cpu; lrc[0x101C/4]=t; g15Clf(lrc+0x101C/4); __asm__ volatile("mfence":::"memory");
  if(g15SLOn())g15SLAdd(21,0xFF,e->cls,t,e->id,e->pid,static_cast<uint32_t>(held/1000000ULL));
- g15Trace(3,e->id,t,0);   // v8h38
+ g15Trace(3,e->id|(static_cast<uint32_t>(e->cls)<<20),t,0);   // v8h38
  if(!g15E7Dead && g15E7Alive(e)){g15FinWait(e); g15E4Run(e,t);}   // v8h37c: a soltura tambem espera o fechamento
 }
 static void g15V8hReleaseAll() {   // sob g15E4Lock
