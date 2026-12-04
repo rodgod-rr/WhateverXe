@@ -6040,6 +6040,35 @@ static int g15OcInfoSysctl SYSCTL_HANDLER_ARGS {
  }
  return sysctl_handle_string(oidp,t,0,req);
 }
+// Teto de 1200 MHz (04/12): registro dos comandos que o driver da Apple manda ao mailbox pcode (0x138124), pelos
+// embrulhos wrapTGLMailboxRead/ReadData/Write (ja seguram o portao do pcode, entao a tabela fica serializada). So
+// memoria (o caminho microWait nao pode logar nem dormir). sysctl debug.g15pcode_info: tipo (L leitura, D leitura com
+// dado, E escrita), comando, dado, vezes, ultimo resultado das leituras.
+struct G15PcEnt { uint32_t tipo, cmd, dado, n, res; };
+static G15PcEnt g15PcTab[40] {}; static uint32_t g15PcUsed {}, g15PcLost {};
+static void g15PcRec(uint32_t tipo,uint32_t cmd,uint32_t dado,uint32_t res) {
+ for(uint32_t i=0;i<g15PcUsed;++i){auto &e=g15PcTab[i];if(e.tipo==tipo&&e.cmd==cmd&&e.dado==dado){++e.n;e.res=res;return;}}
+ if(g15PcUsed<40){g15PcTab[g15PcUsed++]={tipo,cmd,dado,1,res};}else ++g15PcLost;
+}
+static int g15PcInfoSysctl SYSCTL_HANDLER_ARGS {
+ (void)arg1;(void)arg2;
+ static char t[2400]; size_t L=0; t[0]=0;
+ L+=snprintf(t+L,sizeof(t)-L,"entradas %u perdidas %u",g15PcUsed,g15PcLost);
+ for(uint32_t i=0;i<g15PcUsed && L<sizeof(t)-1;++i){auto &e=g15PcTab[i];
+  L+=snprintf(t+L,sizeof(t)-L," | %c cmd %08x dado %08x x%u res %08x","LDE"[e.tipo<3?e.tipo:0],e.cmd,e.dado,e.n,e.res);}
+ return sysctl_handle_string(oidp,t,0,req);
+}
+SYSCTL_PROC(_debug,OID_AUTO,g15pcode_info,CTLTYPE_STRING|CTLFLAG_RD|CTLFLAG_LOCKED,nullptr,0,g15PcInfoSysctl,"A","");
+// MSRs de energia (04/12), so leitura e so desta lista (MSR fora dela pode dar #GP): sysctl debug.g15msr_info.
+static const uint32_t g15MsrList[] {0x1A2,0x1AD,0x1B0,0x1FC,0x601,0x606,0x610,0x615,0x638,0x63A,0x640,
+ 0x642,0x64C,0x64F,0x65C,0x770,0x771,0x774};
+static int g15MsrInfoSysctl SYSCTL_HANDLER_ARGS {
+ (void)arg1;(void)arg2;
+ static char t[1200]; size_t L=0; t[0]=0;
+ for(auto m:g15MsrList) if(L<sizeof(t)-1) L+=snprintf(t+L,sizeof(t)-L,"%s%x %016llx",L?" | ":"",m,g15Rdmsr(m));
+ return sysctl_handle_string(oidp,t,0,req);
+}
+SYSCTL_PROC(_debug,OID_AUTO,g15msr_info,CTLTYPE_STRING|CTLFLAG_RD|CTLFLAG_LOCKED,nullptr,0,g15MsrInfoSysctl,"A","");
 // Teto de 1200 MHz (04/12): teste do PL1 do pacote pelo MCHBAR (PKG_RAPL_LIMIT MMIO 0x59A0, bits 14:0 em 1/8 W, vale o
 // menor entre ele e o MSR 0x610). macOS: 55 W (= TDP); Windows: 157 W. sudo sysctl -w debug.g15pl1=<W> (10..200) grava,
 // =0 volta ao valor salvo; a leitura devolve o PL1 atual em W. MCHBAR = host bridge 0:0.0 cfg 0x48/0x4C. Nao grava se o
@@ -9830,7 +9859,7 @@ void XE::xelpLoadDisplayPool(IOService *provider) {
 // trocado e os sysctls sumiam).
 static void g15RegSysctls() {
  static bool done=false; if(done)return; done=true;
- g15Pl1Start(); sysctl_register_oid(&sysctl__debug_g15ocmbox);sysctl_register_oid(&sysctl__debug_g15ocmbox_info);
+ g15Pl1Start(); sysctl_register_oid(&sysctl__debug_g15ocmbox);sysctl_register_oid(&sysctl__debug_g15ocmbox_info);sysctl_register_oid(&sysctl__debug_g15pcode_info);sysctl_register_oid(&sysctl__debug_g15msr_info);
  sysctl_register_oid(&sysctl__debug_g15gtgov);sysctl_register_oid(&sysctl__debug_g15g70slpc_info);sysctl_register_oid(&sysctl__debug_g15gtgov_info);sysctl_register_oid(&sysctl__debug_g15g70synsw);sysctl_register_oid(&sysctl__debug_g15g70synsw_info);sysctl_register_oid(&sysctl__debug_g15g70arb_info);sysctl_register_oid(&sysctl__debug_g15g70inh_info);sysctl_register_oid(&sysctl__debug_g15g70sba_info);sysctl_register_oid(&sysctl__debug_g15g70sba_dump);sysctl_register_oid(&sysctl__debug_g15g70fin_info);sysctl_register_oid(&sysctl__debug_g15g70resid_info);sysctl_register_oid(&sysctl__debug_g15g70psmi_info);
 }
 
@@ -24021,7 +24050,8 @@ uint32_t XE::wrapTGLMailboxRead(void *controller, uint32_t command) {
  TGLPcodeWait io;
  TGLPcodeGate::Lease<TGLPcodeWait> lease(tglPcodeGate,io,reinterpret_cast<uintptr_t>(current_thread()),TGLPcodeGate::Wait::Sleep1ms);
  if (!lease.acquired()) { __atomic_fetch_add(&tglPcodeGateFailures[0],1,__ATOMIC_RELAXED);return 0; }
- return FunctionCast(wrapTGLMailboxRead,self->orgTGLMailboxRead)(controller,command);
+ const uint32_t r=FunctionCast(wrapTGLMailboxRead,self->orgTGLMailboxRead)(controller,command);
+ g15PcRec(0,command,0,r); return r;
 }
 
 uint32_t XE::wrapTGLMailboxReadData(void *controller, uint32_t command, uint32_t data) {
@@ -24030,7 +24060,8 @@ uint32_t XE::wrapTGLMailboxReadData(void *controller, uint32_t command, uint32_t
  TGLPcodeWait io;
  TGLPcodeGate::Lease<TGLPcodeWait> lease(tglPcodeGate,io,reinterpret_cast<uintptr_t>(current_thread()),TGLPcodeGate::Wait::Sleep1ms);
  if (!lease.acquired()) { __atomic_fetch_add(&tglPcodeGateFailures[1],1,__ATOMIC_RELAXED);return 0; }
- return FunctionCast(wrapTGLMailboxReadData,self->orgTGLMailboxReadData)(controller,command,data);
+ const uint32_t r=FunctionCast(wrapTGLMailboxReadData,self->orgTGLMailboxReadData)(controller,command,data);
+ g15PcRec(1,command,data,r); return r;
 }
 
 void XE::wrapTGLMailboxWrite(void *controller, uint32_t command, uint32_t data, bool microWait) {
@@ -24043,6 +24074,7 @@ void XE::wrapTGLMailboxWrite(void *controller, uint32_t command, uint32_t data, 
  // No logging, registry calls, or sleep may be added to the microWait path.
  if (!lease.acquired()) { __atomic_fetch_add(&tglPcodeGateFailures[2],1,__ATOMIC_RELAXED);return; }
  FunctionCast(wrapTGLMailboxWrite,self->orgTGLMailboxWrite)(controller,command,data,microWait);
+ g15PcRec(2,command,data,0);
 }
 
 // EDRAM hook starts after native forcewake acquisition and returns before
