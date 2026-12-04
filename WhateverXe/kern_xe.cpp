@@ -5261,6 +5261,7 @@ static void g15SbaFix(const G15E4Ctx *e,uint32_t from,uint32_t to) {
 // do proximo contexto chegou na janela em que o HW fecha o anterior (save feito, "Active to Idle" ainda nao escrito no CSB).
 // Quantum de 100 ms nao mudou nada (863 s). Aqui, antes de o tail de um envio do RCS ir ao GuC: se o motor tem um OUTRO
 // contexto ativo com o anel vazio (fechando), espera ate 500 us ele sair. -wex-g15-guc70-nofinwait desliga.
+// v8h37e: o teste com ate 0x40 bytes (24 742 envios na janela) NAO travou; agora so com HEAD = TAIL e ativo (save).
 // v8h37d: -wex-g15-guc70-finforce (TESTE) faz o contrario: espera ate 2 ms o motor entrar na janela e envia nela
 // (esperaram = envios na janela, estouraram = sem janela em 2 ms). Prova da causa: deve travar bem mais rapido.
 // v8h37c: "fechando" = ate 0x40 bytes restantes no anel (a senha ja escrita, trava da v8h37b), espera ate 1 ms, e
@@ -5277,13 +5278,13 @@ static void g15FinWait(const G15E4Ctx *e) {
  static int force=-1; if(force<0)force=checkKernelArgument("-wex-g15-guc70-finforce")?1:0;
  if(force) {   // v8h37d (TESTE): provoca a corrida -- espera o motor ENTRAR na janela de fechamento e so entao envia
   ++g15FinN[0];
-  for(uint32_t u=0;u<2000;u+=2) {
+  for(uint32_t u=0;u<2000;u+=1) {
    const uint32_t st=r(0x2234);
    if(st&0x80) {
     const uint32_t sz=(((r(0x203C)>>12)&0x1FF)+1)<<12, h=r(0x2034)&0x1FFFFC, t=r(0x2030)&0x1FFFF8;
-    if(((t+sz-h)%sz)<=0x40){++g15FinN[1]; if(((r(0x2238)>>5)&0xFFFF)==e->id)++g15FinN[5]; return;}
+    if(((t+sz-h)%sz)==0){++g15FinN[1]; if(((r(0x2238)>>5)&0xFFFF)==e->id)++g15FinN[5]; return;}   // v8h37e: so HEAD = TAIL
    }
-   IODelay(2);
+   IODelay(1);
   }
   ++g15FinN[2]; return;
  }
@@ -5292,7 +5293,8 @@ static void g15FinWait(const G15E4Ctx *e) {
   const uint32_t st=r(0x2234), hi=r(0x2238);
   if(!(st&0x80))break;                                          // nenhum contexto ativo (ou RC6: le 0)
   if(((hi>>5)&0xFFFF)==e->id)mesmo=true;                        // v8h37b: o proprio fechando = lite restore na janela
-  {   // v8h37d: -wex-g15-guc70-finforce (TESTE) faz o contrario: espera ate 2 ms o motor entrar na janela e envia nela
+  {   // v8h37e: o teste com ate 0x40 bytes (24 742 envios na janela) NAO travou; agora so com HEAD = TAIL e ativo (save).
+// v8h37d: -wex-g15-guc70-finforce (TESTE) faz o contrario: espera ate 2 ms o motor entrar na janela e envia nela
 // (esperaram = envios na janela, estouraram = sem janela em 2 ms). Prova da causa: deve travar bem mais rapido.
 // v8h37c: "fechando" = faltam ate 0x40 bytes no anel (PIPE_CONTROL da senha com stall + MI_REPORT_HEAD), nao so HEAD = TAIL
    const uint32_t sz=(((r(0x203C)>>12)&0x1FF)+1)<<12, h=r(0x2034)&0x1FFFFC, t=r(0x2030)&0x1FFFF8;
