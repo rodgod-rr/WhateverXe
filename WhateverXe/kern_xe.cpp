@@ -5256,6 +5256,36 @@ static void g15SbaFix(const G15E4Ctx *e,uint32_t from,uint32_t to) {
   pp=(pp+4*len)&(sz-1); rem-=4*len;
  }
 }
+// G15 GuC 70 v8h37 (03/12): corrida no fim do contexto. Na trava o RCS esta com o contexto ativo, anel vazio (HEAD = TAIL),
+// imagem ja salva e EXECLIST_STATUS = Pending Load + Preempt to Idle Pending + Two Pending Loads (PRM TGL vol. 2c): o Load
+// do proximo contexto chegou na janela em que o HW fecha o anterior (save feito, "Active to Idle" ainda nao escrito no CSB).
+// Quantum de 100 ms nao mudou nada (863 s). Aqui, antes de o tail de um envio do RCS ir ao GuC: se o motor tem um OUTRO
+// contexto ativo com o anel vazio (fechando), espera ate 500 us ele sair. -wex-g15-guc70-nofinwait desliga.
+// g15FinN: 0 envios checados, 1 esperaram, 2 estouraram 500 us, 3 maior espera (us), 4 soma (us).
+static int g15FinOn=-1; static uint32_t g15FinN[5] {};
+static void g15FinWait(const G15E4Ctx *e) {
+ if(g15FinOn<0)g15FinOn=checkKernelArgument("-wex-g15-guc70-nofinwait")?0:1;
+ if(!g15FinOn || e->cls!=0)return;
+ auto m=g15HangMmio; if(!m)return;
+ auto r=[&](uint32_t o){return *reinterpret_cast<volatile uint32_t *>(m+o);};
+ ++g15FinN[0]; uint32_t us=0;
+ for(;us<500;us+=5) {
+  const uint32_t st=r(0x2234), hi=r(0x2238);
+  if(!(st&0x80))break;                                          // nenhum contexto ativo (ou RC6: le 0)
+  if(((hi>>5)&0xFFFF)==e->id)break;                             // e o proprio contexto (lite restore)
+  if((r(0x2034)&0x1FFFFC)!=(r(0x2030)&0x1FFFF8))break;          // ativo com trabalho no anel: preempcao normal
+  IODelay(5);
+ }
+ if(us){++g15FinN[1]; if(us>=500)++g15FinN[2]; if(us>g15FinN[3])g15FinN[3]=us; g15FinN[4]+=us;}
+}
+static int g15FinInfoSysctl SYSCTL_HANDLER_ARGS {
+ (void)arg1;(void)arg2;
+ char t[128];
+ snprintf(t,sizeof(t),"on %d | checados %u | esperaram %u | estouraram %u | max_us %u | soma_us %u",g15FinOn,g15FinN[0],
+  g15FinN[1],g15FinN[2],g15FinN[3],g15FinN[4]);
+ return sysctl_handle_string(oidp,t,0,req);
+}
+SYSCTL_PROC(_debug,OID_AUTO,g15g70fin_info,CTLTYPE_STRING|CTLFLAG_RD|CTLFLAG_LOCKED,nullptr,0,g15FinInfoSysctl,"A","");
 static int g15SbaInfoSysctl SYSCTL_HANDLER_ARGS {   // v8h35
  (void)arg1;(void)arg2;
  char t[160];
@@ -5657,6 +5687,7 @@ static uint64_t g15E4Submit(void *,uint32_t uk,const uint32_t *desc,uint32_t cs,
  g15PselFix(e,v8from,tail);    // v8h26
  g15ArbFix(e,v8from,tail);     // v8h31 (depois do Psel: ele procura o NOOP de alinhamento)
  g15SbaFix(e,v8from,tail);     // v8h35 (Wa_1607854226 no batch de midia do VADriver)
+ g15FinWait(e);                // v8h37: o motor nao pode estar fechando outro contexto
  g15ClfCtx(e,lrc,lsz,false,v8from,tail);   // v8h27: trecho novo do anel
  if(g15SLOn())g15SLSubmit(e,v8from,tail,gc);   // v8d
  // v8h: espera de serializacao ainda nao satisfeita (ou contexto ja retido) -> o trecho fica no host: o tail nao vai a LRC
@@ -9492,7 +9523,7 @@ bool XE::xelpInstallHostRPS(KernelPatcher &patcher,size_t index,mach_vm_address_
     if(ready) {   // G15 #176: governador pela atividade (ligado por padrao)
         char arg[8];
         if(PE_parse_boot_argn("-wex-g15-gtgov-off",arg,sizeof(arg)))g15GtGov=0;
-        sysctl_register_oid(&sysctl__debug_g15gtgov);sysctl_register_oid(&sysctl__debug_g15gtgov_info);sysctl_register_oid(&sysctl__debug_g15g70synsw);sysctl_register_oid(&sysctl__debug_g15g70synsw_info);sysctl_register_oid(&sysctl__debug_g15g70arb_info);sysctl_register_oid(&sysctl__debug_g15g70inh_info);sysctl_register_oid(&sysctl__debug_g15g70sba_info);sysctl_register_oid(&sysctl__debug_g15g70sba_dump);sysctl_register_oid(&sysctl__debug_g15g70resid_info);sysctl_register_oid(&sysctl__debug_g15g70psmi_info);
+        sysctl_register_oid(&sysctl__debug_g15gtgov);sysctl_register_oid(&sysctl__debug_g15gtgov_info);sysctl_register_oid(&sysctl__debug_g15g70synsw);sysctl_register_oid(&sysctl__debug_g15g70synsw_info);sysctl_register_oid(&sysctl__debug_g15g70arb_info);sysctl_register_oid(&sysctl__debug_g15g70inh_info);sysctl_register_oid(&sysctl__debug_g15g70sba_info);sysctl_register_oid(&sysctl__debug_g15g70sba_dump);sysctl_register_oid(&sysctl__debug_g15g70fin_info);sysctl_register_oid(&sysctl__debug_g15g70resid_info);sysctl_register_oid(&sysctl__debug_g15g70psmi_info);
     }
     return ready;
 }
