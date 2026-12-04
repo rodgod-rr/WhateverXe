@@ -5261,6 +5261,8 @@ static void g15SbaFix(const G15E4Ctx *e,uint32_t from,uint32_t to) {
 // do proximo contexto chegou na janela em que o HW fecha o anterior (save feito, "Active to Idle" ainda nao escrito no CSB).
 // Quantum de 100 ms nao mudou nada (863 s). Aqui, antes de o tail de um envio do RCS ir ao GuC: se o motor tem um OUTRO
 // contexto ativo com o anel vazio (fechando), espera ate 500 us ele sair. -wex-g15-guc70-nofinwait desliga.
+// v8h37c: "fechando" = ate 0x40 bytes restantes no anel (a senha ja escrita, trava da v8h37b), espera ate 1 ms, e
+// tambem na soltura dos retidos (g15V8hGo).
 // v8h37b: vale tambem para o PROPRIO contexto (2o envio na janela = lite restore com o FORCE_RESTORE; CSB "55 -> 55
 // preempted" na trava da v8h37). g15FinN[5] = esperas em que o ativo era o proprio.
 // g15FinN: 0 envios checados, 1 esperaram, 2 estouraram 500 us, 3 maior espera (us), 4 soma (us).
@@ -5271,14 +5273,17 @@ static void g15FinWait(const G15E4Ctx *e) {
  auto m=g15HangMmio; if(!m)return;
  auto r=[&](uint32_t o){return *reinterpret_cast<volatile uint32_t *>(m+o);};
  ++g15FinN[0]; uint32_t us=0; bool mesmo=false;
- for(;us<500;us+=5) {
+ for(;us<1000;us+=5) {
   const uint32_t st=r(0x2234), hi=r(0x2238);
   if(!(st&0x80))break;                                          // nenhum contexto ativo (ou RC6: le 0)
   if(((hi>>5)&0xFFFF)==e->id)mesmo=true;                        // v8h37b: o proprio fechando = lite restore na janela
-  if((r(0x2034)&0x1FFFFC)!=(r(0x2030)&0x1FFFF8))break;          // ativo com trabalho no anel: preempcao normal
+  {   // v8h37c: "fechando" = faltam ate 0x40 bytes no anel (PIPE_CONTROL da senha com stall + MI_REPORT_HEAD), nao so HEAD = TAIL
+   const uint32_t sz=(((r(0x203C)>>12)&0x1FF)+1)<<12, h=r(0x2034)&0x1FFFFC, t=r(0x2030)&0x1FFFF8;
+   if(((t+sz-h)%sz)>0x40)break;                                 // ativo com trabalho de verdade: preempcao normal
+  }
   IODelay(5);
  }
- if(us){++g15FinN[1]; if(us>=500)++g15FinN[2]; if(us>g15FinN[3])g15FinN[3]=us; g15FinN[4]+=us; if(mesmo)++g15FinN[5];}
+ if(us){++g15FinN[1]; if(us>=1000)++g15FinN[2]; if(us>g15FinN[3])g15FinN[3]=us; g15FinN[4]+=us; if(mesmo)++g15FinN[5];}
 }
 static int g15FinInfoSysctl SYSCTL_HANDLER_ARGS {
  (void)arg1;(void)arg2;
@@ -7284,7 +7289,7 @@ static bool g15V8hTry(G15E4Ctx *e,uint32_t from,uint32_t tail) {
 static void g15V8hGo(G15E4Ctx *e,uint32_t t,uint64_t held) {
  auto lrc=e->cpu; lrc[0x101C/4]=t; g15Clf(lrc+0x101C/4); __asm__ volatile("mfence":::"memory");
  if(g15SLOn())g15SLAdd(21,0xFF,e->cls,t,e->id,e->pid,static_cast<uint32_t>(held/1000000ULL));
- if(!g15E7Dead && g15E7Alive(e))g15E4Run(e,t);
+ if(!g15E7Dead && g15E7Alive(e)){g15FinWait(e); g15E4Run(e,t);}   // v8h37c: a soltura tambem espera o fechamento
 }
 static void g15V8hReleaseAll() {   // sob g15E4Lock
  if(!g15V8HN)return;
