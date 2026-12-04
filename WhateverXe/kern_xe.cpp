@@ -6066,7 +6066,7 @@ static volatile uint32_t *g15Pl1Reg() {
  return g15Pl1Va;
 }
 // PL1 automatico (04/12, decisao do usuario): na tomada 157 W (como o Windows), na bateria o valor do BIOS (55 W = TDP).
-// Fonte = ExternalConnected do IOPMPowerSource (AppleSmartBattery), lido a cada 5 s (o servico so e publicado no boot,
+// Fonte = ExternalConnected do IOPMPowerSource (AppleSmartBattery), lido a cada 10 s (o servico so e publicado no boot,
 // como no IntelHybridCores); a cada volta, se o PL1 do MCHBAR nao for o alvo (troca de fonte, despertar), grava de novo.
 // Independe do governador. Boot-args: wexg15pl1=<bat>,<ac> (W; 0 = valor do BIOS), -wex-g15-pl1-off desliga.
 // debug.g15pl1: leitura = PL1 atual em W; gravar N (10..200) = manual (o automatico para ate -1), 0 = BIOS + manual,
@@ -6094,7 +6094,7 @@ static void g15Pl1Check() {
 }
 static void g15Pl1Tick(thread_call_param_t,thread_call_param_t) {
  g15Pl1Check();
- uint64_t dl; clock_interval_to_deadline(5,kSecondScale,&dl); thread_call_enter_delayed(g15Pl1Tc,dl);
+ uint64_t dl; clock_interval_to_deadline(10,kSecondScale,&dl); thread_call_enter_delayed(g15Pl1Tc,dl);
 }
 static bool g15Pl1SrcPub(void *,void *,IOService *svc,IONotifier *) {
  if(!svc || g15Pl1Src)return true;
