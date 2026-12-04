@@ -42,7 +42,8 @@ inline Client clientForFile(const char *path, bool executable) {
         path += sizeof(va)-1;
         // G15 VP9 (26/11): V9 is the G15 VP9 context library the TGLVA loads (weak) next to the driver; without it
         // Safari's in-process VP9 decode cannot create a context and YouTube falls back to 480p.
-        return !strcmp(path, "AppleIntelTGLGraphicsVADriver") || !strcmp(path, "TGLVA") || !strcmp(path, "V9") ?
+        return !strcmp(path, "AppleIntelTGLGraphicsVADriver") || !strcmp(path, "TGLVA") || !strcmp(path, "P") ||
+               !strcmp(path, "V9") ?
             Client::WebKitGPU : Client::None;
     }
     // G15 (26/11): the TGL VAME bundle (ME access for video, the path Apple's WebKit GPU sandbox already admits through

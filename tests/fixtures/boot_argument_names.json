@@ -115,6 +115,7 @@
     "-display13trace",
     "-n97displaytrace"
   ],
+  "-wex-tgl-edp-keep": [],
   "-wex-tgl-off": [
     "-igfxtgloff"
   ],
@@ -148,5 +149,6 @@
   "-wex-adlp-load-only": [],
   "-wex-display13-offline": [],
   "-wex-dsi-hdmi-test": [],
-  "-wex-dsi-power-test": []
+  "-wex-dsi-power-test": [],
+  "-wex-no-edp": []
 }
