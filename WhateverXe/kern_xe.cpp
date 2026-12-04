@@ -9664,6 +9664,13 @@ void XE::xelpLoadDisplayPool(IOService *provider) {
     }
 }
 
+// SLPC (04/12): registro dos sysctls do governador/GuC 70 separado do pmNotify (com -wex-g15-guc70-slpc o pmNotify nao e
+// trocado e os sysctls sumiam).
+static void g15RegSysctls() {
+ static bool done=false; if(done)return; done=true;
+ sysctl_register_oid(&sysctl__debug_g15gtgov);sysctl_register_oid(&sysctl__debug_g15g70slpc_info);sysctl_register_oid(&sysctl__debug_g15gtgov_info);sysctl_register_oid(&sysctl__debug_g15g70synsw);sysctl_register_oid(&sysctl__debug_g15g70synsw_info);sysctl_register_oid(&sysctl__debug_g15g70arb_info);sysctl_register_oid(&sysctl__debug_g15g70inh_info);sysctl_register_oid(&sysctl__debug_g15g70sba_info);sysctl_register_oid(&sysctl__debug_g15g70sba_dump);sysctl_register_oid(&sysctl__debug_g15g70fin_info);sysctl_register_oid(&sysctl__debug_g15g70resid_info);sysctl_register_oid(&sysctl__debug_g15g70psmi_info);
+}
+
 bool XE::xelpInstallHostRPS(KernelPatcher &patcher,size_t index,mach_vm_address_t address,size_t size) {
     const char *symbol="__ZN31AppleIntelFramebufferController8pmNotifyEjjPyPj";
     const uint8_t stub[] {0x55,0x48,0x89,0xE5,0x48,0xFF,0x05,0x99,0x1B,0x0C,0,0xB8,0xC7,0x02,0,0xE0,0x5D,0xC3};
@@ -9677,7 +9684,7 @@ bool XE::xelpInstallHostRPS(KernelPatcher &patcher,size_t index,mach_vm_address_
     if(ready) {   // G15 #176: governador pela atividade (ligado por padrao)
         char arg[8];
         if(PE_parse_boot_argn("-wex-g15-gtgov-off",arg,sizeof(arg)))g15GtGov=0;
-        sysctl_register_oid(&sysctl__debug_g15gtgov);sysctl_register_oid(&sysctl__debug_g15g70slpc_info);sysctl_register_oid(&sysctl__debug_g15gtgov_info);sysctl_register_oid(&sysctl__debug_g15g70synsw);sysctl_register_oid(&sysctl__debug_g15g70synsw_info);sysctl_register_oid(&sysctl__debug_g15g70arb_info);sysctl_register_oid(&sysctl__debug_g15g70inh_info);sysctl_register_oid(&sysctl__debug_g15g70sba_info);sysctl_register_oid(&sysctl__debug_g15g70sba_dump);sysctl_register_oid(&sysctl__debug_g15g70fin_info);sysctl_register_oid(&sysctl__debug_g15g70resid_info);sysctl_register_oid(&sysctl__debug_g15g70psmi_info);
+        g15RegSysctls();
     }
     return ready;
 }
@@ -18028,6 +18035,7 @@ bool XE::processKextFull(KernelPatcher &patcher, size_t index, mach_vm_address_t
     IORegistryEntry::getRegistryRoot()->setProperty("TGLHostRPSReady",ready);
     patcher.clearError();
    }
+   if(checkKernelArgument("-wex-g15-guc70"))g15RegSysctls();   // SLPC (04/12): sysctls mesmo sem o pmNotify trocado
 
 			tglConnectionImage = address;
 			tglConnectionImageSize = size;
