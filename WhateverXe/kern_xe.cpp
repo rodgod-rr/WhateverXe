@@ -435,6 +435,23 @@ static bool tglAlderLakeNGoldenRestore(void *context);
 static void adlnCaptureOwnedGolden(void *context);
 uint32_t tglCPSCounts[17] {}; // attempts, failures, GGTT, pointer, RCS, samples,
                            // bit set/unset, last7304, last21C0, ptr match/mismatch
+// G15 9B.5 (05/12): o GuC 70 mora no XeGuC.kext. Ele publica "XeGuC" na raiz do IORegistry no start (antes do TGL e do
+// FB carregarem); sem "Off" no texto = ativo, e o modo firmware (sched4/guc70) liga sem boot-args. Os boot-args antigos
+// continuam valendo. -xeguc-noslpc tira o SLPC (a frequencia volta para o governador do WEX).
+static bool g15XeGuC() {
+ static int on=-1; if(on>0)return true;
+ const OSString *st=nullptr;
+ if(auto o=IORegistryEntry::getRegistryRoot()->getProperty("XeGuC"))st=OSDynamicCast(OSString,o);
+ const bool v=st && strncmp(st->getCStringNoCopy(),"Off",3)!=0;
+ if(v){on=1;IORegistryEntry::getRegistryRoot()->setProperty("G15XeGuCSeen",true);}
+ return v;
+}
+static bool g15Arg(const char *name) {
+ if(checkKernelArgument(name))return true;
+ if(!strcmp(name,"-wex-g15-sched4") || !strcmp(name,"-wex-g15-guc70"))return g15XeGuC();
+ if(!strcmp(name,"-wex-g15-guc70-slpc"))return g15XeGuC() && !checkKernelArgument("-xeguc-noslpc");
+ return false;
+}
 // G15 GuC 70 (etapa 6): modo 70 ligado e estado da etapa 6 (regset, 0x20E0, politica global), usados no batch abaixo.
 static bool g15Guc70On {};
 static bool g15NoCtxBB {}; static uint32_t g15V8h30[2] {};   // v8h30: 0x20D8 no batch, ARB enable no batch // v8h20
@@ -4212,7 +4229,7 @@ __attribute__((noinline)) static void g15PcBoot(KernelPatcher &patcher,size_t in
 // acelerador espera o do FB terminar (ate 30 s). -wex-g15-sched4-noserial desliga.
 static volatile bool g15FbStartDone {};
 static bool g15DisplayFwGate() {
- return checkKernelArgument("-disablegfxfirmware") || checkKernelArgument("-wex-g15-sched4");
+ return checkKernelArgument("-disablegfxfirmware") || g15Arg("-wex-g15-sched4");
 }
 
 // Teto de 1200 MHz (04/12): registro dos comandos que o driver da Apple manda ao mailbox pcode (0x138124), pelos
@@ -12567,7 +12584,7 @@ bool XE::processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_add
 			auto selectorSite=reinterpret_cast<uint8_t *>(address+0x25189);
 			// G15 GuC 70 v8h23 (03/12): no modo GuC volta a preempcao por objeto da Apple (20EC[0]=1, 2580[0]=1, 20E0[14]
 			// por contexto); o FF DOP (20EC[1]) e o FF_MODE2 da WEX continuam. -wex-g15-guc70-wexobj volta ao da WEX.
-			const bool g15AppleObj=checkKernelArgument("-wex-g15-guc70") && !checkKernelArgument("-wex-g15-guc70-wexobj");
+			const bool g15AppleObj=g15Arg("-wex-g15-guc70") && !checkKernelArgument("-wex-g15-guc70-wexobj");
 			IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70AppleObjPreempt",g15AppleObj);
 			bool selectorOK=objectPreemptOK && !memcmp(selectorSite,objectSelectorFind,sizeof(objectSelectorFind));
 			patcher.clearError();
@@ -12839,8 +12856,8 @@ bool XE::processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_add
 			IORegistryEntry::getRegistryRoot()->setProperty("TGLGuCDiagnosticRouted", gucOK);
 			// 9B.4 (05/12): o GuC 70 (troca, ADS, CTB, envio, recuperacao, repouso, SLPC/GuCRC/PG) mudou para o XeGuC.kext;
 			// aqui so fica o lote de contexto (0x20E0, 0x2580, 0x20D8, ARB), ligado pelos mesmos boot-args.
-			g15Guc70On=checkKernelArgument("-wex-g15-sched4") && !checkKernelArgument("-disablegfxfirmware") &&
-			           checkKernelArgument("-wex-g15-guc70");
+			g15Guc70On=g15Arg("-wex-g15-sched4") && !checkKernelArgument("-disablegfxfirmware") &&
+			           g15Arg("-wex-g15-guc70");
 			// Guard every byte of the replaced straight-line write block; resume
 			// before its first branch. Never relocate a branch or kernel wait call.
 			const uint8_t dmaWrites[] {0x44,0x89,0xAF,0x10,0xC3,0,0,0x44,0x89,0xBF,0,0xC3,0,0,
@@ -13315,7 +13332,7 @@ bool XE::processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_add
              };
              // G15 GuC 70 v8h23 (03/12): no modo GuC o SEMAPHORE_WAIT da senha fica nativo (sem a reserva extra de TLB);
              // o TLB do BCS/video com o pre-parser (como o Linux) continua. -wex-g15-guc70-wexsem volta a rota.
-             const bool g15NativeSem=checkKernelArgument("-wex-g15-guc70") && !checkKernelArgument("-wex-g15-guc70-wexsem");
+             const bool g15NativeSem=g15Arg("-wex-g15-guc70") && !checkKernelArgument("-wex-g15-guc70-wexsem");
              IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70NativeSemaphore",g15NativeSem);
              semaphoreTLBOK=patcher.routeMultiple(index,routes,g15NativeSem?2:arrsize(routes),address,size);
             }
@@ -13822,14 +13839,14 @@ bool XE::processKextFull(KernelPatcher &patcher, size_t index, mach_vm_address_t
    // frequencia: a GT ficava em RPn (300 MHz) com carga (Geekbench parado no compute). O mesmo governador do host serve
    // (ocupacao pelo contador do RC6). -wex-g15-guc70-norps volta ao stub.
    if(tglAcceleratorRequested && (checkKernelArgument("-disablegfxfirmware") ||
-      (checkKernelArgument("-wex-g15-guc70") && !checkKernelArgument("-wex-g15-guc70-norps") &&
-       !checkKernelArgument("-wex-g15-guc70-slpc"))) &&   // SLPC (04/12): frequencia do GuC, pmNotify fica no stub
+      (g15Arg("-wex-g15-guc70") && !checkKernelArgument("-wex-g15-guc70-norps") &&
+       !g15Arg("-wex-g15-guc70-slpc"))) &&   // SLPC (04/12): frequencia do GuC, pmNotify fica no stub
       !checkKernelArgument("-wex-no-host-rps")) {
     const bool ready=xelpInstallHostRPS(patcher,index,address,size);
     IORegistryEntry::getRegistryRoot()->setProperty("TGLHostRPSReady",ready);
     patcher.clearError();
    }
-   if(checkKernelArgument("-wex-g15-guc70"))g15RegSysctls();   // SLPC (04/12): sysctls mesmo sem o pmNotify trocado
+   if(g15Arg("-wex-g15-guc70"))g15RegSysctls();   // SLPC (04/12): sysctls mesmo sem o pmNotify trocado
 
 			tglConnectionImage = address;
 			tglConnectionImageSize = size;
@@ -15620,7 +15637,7 @@ bool XE::wrapTGLFramebufferStart(IOService *that, IOService *provider) {
  // G15 (28/11, sched4): sem -disablegfxfirmware o framebuffer le GFMPPFM (Info.plist = 2) e liga a gerencia de
  // energia pelo GuC (accelWillLoadGuC/doPMWork espera fGucOnline). No teste, deixar 0 como com a flag, com ou sem
  // acelerador (-wex-noaccel separa o display do GuC).
- if (checkKernelArgument("-wex-g15-sched4") && !checkKernelArgument("-disablegfxfirmware")) {
+ if (g15Arg("-wex-g15-sched4") && !checkKernelArgument("-disablegfxfirmware")) {
   auto old=OSDynamicCast(OSDictionary,that->getProperty("FeatureControl"));
   auto features=old ? OSDictionary::withDictionary(old) : OSDictionary::withCapacity(1);
   auto zero=OSNumber::withNumber(0ULL,32);
@@ -15635,7 +15652,7 @@ bool XE::wrapTGLFramebufferStart(IOService *that, IOService *provider) {
  // v4/v6 (com ele) travaram logo depois de "TGL framebuffer start entered".
  // G15 (29/11): aquelas v4/v6 tinham o GuC v33 recusado (a trava pode nao ter sido deste bloco). No sched4 o boot trava
  // logo apos a "piscada" da tomada do framebuffer; -wex-g15-sched4-fbthread liga o ThreadingMode 0 tambem no modo GuC.
- const bool g15FbThread=checkKernelArgument("-wex-g15-sched4") && checkKernelArgument("-wex-g15-sched4-fbthread");
+ const bool g15FbThread=g15Arg("-wex-g15-sched4") && checkKernelArgument("-wex-g15-sched4-fbthread");
  if (callbackXE->tglAcceleratorRequested && (checkKernelArgument("-disablegfxfirmware") || g15FbThread)) {
   auto old=OSDynamicCast(OSDictionary,that->getProperty("FeatureControl"));
   auto features=old ? OSDictionary::withDictionary(old) : OSDictionary::withCapacity(1);
@@ -15784,7 +15801,7 @@ bool XE::wrapTGLAcceleratorStart(IOService *that, IOService *provider) {
 	// nada mais do WEX muda. Exige boot SEM -disablegfxfirmware (com ele o driver forca o 5 e isto nao roda).
 	// Registro: G15Sched4 = Requested/NoDevelopment/HostForced. Se o firmware falhar, o driver cai no host sozinho
 	// (SchedulerFallbackOnFirmwareFail = 1), mas sem os ganchos de host do WEX.
-	if (checkKernelArgument("-wex-g15-sched4")) {
+	if (g15Arg("-wex-g15-sched4")) {
 		const char *state="HostForced";
 		if (!checkKernelArgument("-disablegfxfirmware")) {
 			auto dev=OSDynamicCast(OSDictionary,that->getProperty("Development"));
@@ -15826,7 +15843,7 @@ bool XE::wrapTGLAcceleratorStart(IOService *that, IOService *provider) {
 	// G15 (28/11, v11): no modo GuC o motor de video (VCS, stampIdx 3) nunca conclui (gpu_stamp=0) e a recuperacao
 	// derruba o sistema depois do login. No teste, tirar o video por hardware (AppleGVA nao acha o acelerador).
 	// -wex-g15-sched4-video mantem.
-	if (checkKernelArgument("-wex-g15-sched4") && !checkKernelArgument("-disablegfxfirmware") &&
+	if (g15Arg("-wex-g15-sched4") && !checkKernelArgument("-disablegfxfirmware") &&
 	    checkKernelArgument("-wex-g15-sched4-novideo")) {
 		static const char *gva[] {"IOGVABGRAEnc","IOGVACodec","IOGVAHEVCDecode","IOGVAHEVCDecodeCapabilities",
 			"IOGVAHEVCEncodeCapabilities","IOGVAScaler","IOGVAXDecode","IOVARendererID"};
@@ -15855,7 +15872,7 @@ bool XE::wrapTGLAcceleratorStart(IOService *that, IOService *provider) {
   }
 	}
 	tglObserveAccelerator(that, 2, false, 0, reinterpret_cast<uintptr_t>(provider));
-	if (checkKernelArgument("-wex-g15-sched4") && !checkKernelArgument("-disablegfxfirmware") &&
+	if (g15Arg("-wex-g15-sched4") && !checkKernelArgument("-disablegfxfirmware") &&
 	    !checkKernelArgument("-wex-g15-sched4-noserial")) {
 		uint32_t ms=0;
 		while (!__atomic_load_n(&g15FbStartDone,__ATOMIC_ACQUIRE) && ms<30000) {IOSleep(20);ms+=20;}
@@ -16225,7 +16242,7 @@ void XE::tglObserveAccelerator(IOService *that, uint32_t stage, bool done, uint6
 	SYSLOG("igfx", "TGL accel stage=%u done=%u result=%llx detail=%llx", stage, done, result, detail);
 	// G15 (28/11): no teste do escalonador 4, dizer na tela qual escalonador ficou (bits 23-25 de accel+0x1190:
 	// 3 GuC Apple, 4 GuC Intel, 5 host = caiu no host) e o GUC_STATUS (MMIO 0xC000; ukernel f0 = GuC pronto).
-	if (stage == 4 && done && checkKernelArgument("-wex-g15-sched4")) {
+	if (stage == 4 && done && g15Arg("-wex-g15-sched4")) {
 		auto a = reinterpret_cast<uint8_t *>(that);
 		const uint64_t flags = *reinterpret_cast<const uint64_t *>(a + 0x1190);
 		auto mmio = *reinterpret_cast<volatile uint8_t **>(a + 0x1240);
