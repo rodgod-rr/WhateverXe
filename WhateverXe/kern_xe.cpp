@@ -4538,6 +4538,84 @@ static void g15TraceFreeze() {
  if(g15TrFrozen)return; g15TrFrozen=1;
  g15TrFI=g15TrI; memcpy(g15TrF,g15Tr,sizeof(g15Tr));
 }
+// G15 GuC 70 SLPC (04/12, docs/GUC70-SLPC.md): -wex-g15-guc70-slpc entrega a frequencia da GT ao SLPC do GuC, como o
+// driver Intel do Windows (FEATURE 0x0100003E, bit 2 = GUC_CTL_ENABLE_SLPC). So frequencia: o RC6 fica com o host (sem
+// SETUP_PC_GUCRC 0x3004). Seguindo o i915 (intel_guc_slpc_enable) e o Xe (xe_guc_pc_start), ABI guc_actions_slpc_abi.h:
+// pagina slpc_shared_data (8 KB) no fim do buffer do ADS (GGTT); cabecalho size = 8192; override params a partir do byte
+// 192 (bits[8], values[256]): GTPERF ligado, BALANCER e DCC desligados (Gen12.0 < 12.70); H2G 0x3003 com
+// SLPC_EVENT(id,argc) = id<<8 | argc: RESET(0) {ggtt, 0}, espera global_state = RUNNING (3); PARAMETER_SET(6): max unslice
+// (7) = RP0, ignore efficient freq (28) = 1, min unslice (6) = RPn (caps 0x145998, 50 MHz); QUERY_TASK_STATE(5) uma vez.
+// GEN6_PMINTRMSK 0xA168: limpa ARAT_EXPIRED_INTRMSK (bit 9), como intel_guc_pm_intrmsk_enable (-wex-g15-guc70-slpc-noarat
+// nao mexe); a cada 1 s, se o bit voltar, limpa de novo e conta. Nada periodico por H2G (MeowXE3 0107). Refeito em toda
+// subida do CTB (boot, recarga da Apple, recuperacao da etapa 7). O governador nao grava 0xA008 e o pmNotify nao e trocado.
+// debug.g15g70slpc_info / registro G15Guc70Slpc = g15SlpcSt: 0 resets, 1 estado, 2 us ate RUNNING, 3 resp RESET,
+// 4 resp max, 5 resp ignore_eff, 6 resp min, 7 erros, 8 RP0 MHz, 9 RPn MHz, 10 task status, 11 task freq (8 bits: max
+// unslice, min unslice, max slice, min slice, x 50/3 MHz), 12 PMINTRMSK antes, 13 PMINTRMSK ultimo, 14 rearmes, 15 size lido.
+static int g15SlpcOn=-1;
+static bool g15Slpc() {if(g15SlpcOn<0)g15SlpcOn=checkKernelArgument("-wex-g15-guc70-slpc")?1:0;return g15SlpcOn;}
+static volatile uint32_t *g15SlpcVa {}; static uint32_t g15SlpcG {};
+static uint32_t g15SlpcSt[16] {};
+static uint32_t g15Ct70Send(const uint32_t *a,uint32_t n,uint32_t *resp,uint32_t &us);
+static void g15SlpcFlush() {
+ for(uint32_t o=0;o<0x2000/4;o+=16)g15Clf(g15SlpcVa+o);
+ __asm__ volatile("mfence":::"memory");
+}
+static uint32_t g15SlpcEvent(uint32_t ev,uint32_t d1,uint32_t d2) {
+ const uint32_t a[4] {0x3003,(ev<<8)|2,d1,d2}; uint32_t resp[4] {},us=0;
+ g15Trace(4,a[1],0x3003,d1);
+ const uint32_t r=g15Ct70Send(a,4,resp,us);
+ if((r>>28)!=0xF)++g15SlpcSt[7];
+ return r;
+}
+static void g15SlpcStart(volatile uint8_t *m) {
+ auto p=g15SlpcVa; auto &s=g15SlpcSt;
+ if(!p || !g15SlpcG || !m){++s[7];return;}
+ auto r=[&](uint32_t o){return *reinterpret_cast<volatile uint32_t *>(m+o);};
+ ++s[0];
+ for(uint32_t i=0;i<0x2000/4;++i)p[i]=0;
+ p[0]=0x2000;                                                         // header.size = sizeof(slpc_shared_data)
+ auto set=[&](uint32_t id,uint32_t v){p[48+(id>>5)]|=1U<<(id&31);p[56+id]=v;};
+ set(0,1); set(1,0);                                                  // TASK_ENABLE_GTPERF
+ set(3,1); set(2,0);                                                  // TASK_DISABLE_BALANCER
+ set(5,1); set(4,0);                                                  // TASK_DISABLE_DCC
+ g15SlpcFlush();
+ s[3]=g15SlpcEvent(0,g15SlpcG,0);                                     // SLPC_EVENT_RESET
+ if((s[3]>>28)!=0xF)return;
+ uint32_t us=0;
+ for(;us<100000;us+=20){g15Clf(p);__asm__ volatile("mfence":::"memory");if(p[1]==3)break;IODelay(20);}
+ s[1]=p[1]; s[2]=us; s[15]=p[0];
+ if(p[1]!=3){++s[7];return;}
+ const uint32_t caps=r(0x145998), lo=(caps>>16)&255, hi=caps&255;
+ if(lo && lo<=hi && hi<=85) {
+  s[8]=hi*50; s[9]=lo*50;
+  s[4]=g15SlpcEvent(6,7,s[8]);                                        // GLOBAL_MAX_GT_UNSLICE_FREQ_MHZ = RP0
+  s[5]=g15SlpcEvent(6,28,1);                                          // IGNORE_EFFICIENT_FREQUENCY
+  s[6]=g15SlpcEvent(6,6,s[9]);                                        // GLOBAL_MIN_GT_UNSLICE_FREQ_MHZ = RPn
+ } else ++s[7];
+ if((g15SlpcEvent(5,g15SlpcG,0)>>28)==0xF) {                          // QUERY_TASK_STATE (uma vez)
+  g15SlpcFlush(); s[10]=p[32]; s[11]=p[33];
+ }
+ if(!checkKernelArgument("-wex-g15-guc70-slpc-noarat")) {
+  *reinterpret_cast<volatile uint32_t *>(m+0xA188)=0x00200020;
+  for(int i=0;i<500 && !(r(0x130044)&0x20);++i)IODelay(10);
+  const uint32_t v=r(0xA168); s[12]=v;
+  *reinterpret_cast<volatile uint32_t *>(m+0xA168)=v&~0x200U; s[13]=r(0xA168);
+  *reinterpret_cast<volatile uint32_t *>(m+0xA188)=0x00200000;
+ }
+}
+static int g15SlpcSysctl SYSCTL_HANDLER_ARGS {
+ (void)arg1;(void)arg2;
+ auto &s=g15SlpcSt; uint32_t st=s[1], tf=s[11];
+ if(g15SlpcVa){g15Clf(g15SlpcVa);__asm__ volatile("mfence":::"memory");st=g15SlpcVa[1];}
+ static const char *nm[6] {"NOT_RUNNING","INITIALIZING","RESETTING","RUNNING","SHUTTING_DOWN","ERROR"};
+ char t[400];
+ snprintf(t,sizeof(t),"on %d | resets %u | estado %u %s | us %u | size %u | resp reset %08x max %08x ieff %08x min %08x | "
+  "erros %u | rp0 %u rpn %u | task %08x freq max %u min %u MHz | pmintrmsk %08x -> %08x rearmes %u",
+  g15Slpc()?1:0,s[0],st,st<6?nm[st]:"?",s[2],s[15],s[3],s[4],s[5],s[6],s[7],s[8],s[9],s[10],(tf&0xFF)*50/3,((tf>>8)&0xFF)*50/3,
+  s[12],s[13],s[14]);
+ return sysctl_handle_string(oidp,t,0,req);
+}
+SYSCTL_PROC(_debug,OID_AUTO,g15g70slpc_info,CTLTYPE_STRING|CTLFLAG_RD|CTLFLAG_LOCKED,nullptr,0,g15SlpcSysctl,"A","");
 // Etapa 8b: registro por CAT error (G15Guc70Cat = 8 entradas de 20 dw, a mais nova em k%8; dw 0 do bloco extra = total).
 // No G2H (so MMIO): 0 id GuC, 1 RING_FAULT 0xCEC4 (b0 valido, b2:1 tipo 0 PTE/1 PDE/2 PDP/3 PML4, b10:3 fonte, b14:12
 // classe), 2 FAULT_TLB_DATA0 0xCEB8 (VA>>12), 3 DATA1 0xCEBC (b3:0 VA 47:44, b4 GGTT), 4 ACTHD, 5 ACTHD_UDW, 6 BBADDR,
@@ -4675,6 +4753,10 @@ static bool g15Ct70Up() {
   const uint32_t a[4] {0x0509,(0x1001U<<16)|2,100,50}; uint32_t resp[4] {},us2=0;
   g15E6[8]=g15Ct70Send(a,4,resp,us2); g15E6[9]=us2;
   IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70E6",g15E6,sizeof(g15E6));
+ }
+ if(ok && g15Slpc()) {   // SLPC (04/12): RESET + limites a cada subida do CTB, antes do 1o REGISTER
+  g15SlpcStart(m);
+  IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70Slpc",g15SlpcSt,sizeof(g15SlpcSt));
  }
  return ok;
 }
@@ -5906,18 +5988,26 @@ static void g15E6RpsFire(thread_call_param_t,thread_call_param_t) {
  auto m=g15HangMmio;
  if(m && g15GtGov) {
   auto r=[&](uint32_t a){return *reinterpret_cast<volatile uint32_t *>(m+a);};
-  const uint32_t caps=r(0x145998), f=g15GovPick(m,caps);
+  // SLPC (04/12): com -wex-g15-guc70-slpc a frequencia e do GuC; aqui so leitura (nada de 0xA008).
+  const uint32_t caps=r(0x145998), f=g15Slpc()?0U:g15GovPick(m,caps);
   if(f) {
    const uint32_t enc=(f*3)<<23;
    if(enc!=g15E6Rps[1]) {
     *reinterpret_cast<volatile uint32_t *>(m+0xA188)=0x00200020;
     for(int i=0;i<500 && !(r(0x130044)&0x20);++i)IODelay(10);
     *reinterpret_cast<volatile uint32_t *>(m+0xA008)=enc; (void)r(0xA008);
+    const uint32_t st=r(0xA01C);
     *reinterpret_cast<volatile uint32_t *>(m+0xA188)=0x00200000;
     g15E6Rps[1]=enc; ++g15E6Rps[0];
+    g15Trace(7,0,enc,st);   // traco tipo 7: pedido de frequencia do governador (a1 RPNSWREQ, a2 RPSTAT)
    }
   }
   g15E6Rps[2]=r(0xA01C); g15E6Rps[3]=caps;
+  if(g15Slpc()) {   // traco tipo 7, origem 1: mudanca vista no pedido (0xA008, gravado pelo SLPC) ou no RPSTAT (sem forcewake)
+   static uint32_t lastReq=0,lastSt=0;
+   const uint32_t req=r(0xA008)&(0x1FFU<<23), st=g15E6Rps[2]&(0x1FFU<<23);
+   if((req && req!=lastReq) || (st && st!=lastSt)){g15Trace(7,1,r(0xA008),g15E6Rps[2]); if(req)lastReq=req; if(st)lastSt=st;}
+  }
   static uint32_t tick=0;
   if(++tick>=50) {
    tick=0;
@@ -5927,6 +6017,10 @@ static void g15E6RpsFire(thread_call_param_t,thread_call_param_t) {
    const uint64_t vr=g15Rdmsr(0x601), pl=g15Rdmsr(0x610);
    g15E6Rps[8]=static_cast<uint32_t>(vr); g15E6Rps[9]=static_cast<uint32_t>(vr>>32);
    g15E6Rps[10]=static_cast<uint32_t>(pl); g15E6Rps[11]=static_cast<uint32_t>(pl>>32); g15E6Rps[12]=static_cast<uint32_t>(g15Rdmsr(0x606)); g15E6Rps[13]=r(0x145994);
+   if(g15Slpc() && g15SlpcSt[1]==3 && !checkKernelArgument("-wex-g15-guc70-slpc-noarat")) {   // SLPC: ARAT continua desmascarado
+    const uint32_t v=r(0xA168); g15SlpcSt[13]=v;
+    if(v&0x200U){*reinterpret_cast<volatile uint32_t *>(m+0xA168)=v&~0x200U; ++g15SlpcSt[14];}
+   }
    *reinterpret_cast<volatile uint32_t *>(m+0xA188)=0x00200000;
   }
  }
@@ -5980,6 +6074,7 @@ static bool g15E4Tick() {
   IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70Capture",cap,32+g15CapLen);}
  IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70V8h",g15V8HSt,sizeof(g15V8HSt));
  IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70Rps",g15E6Rps,sizeof(g15E6Rps));
+ if(g15Slpc())IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70Slpc",g15SlpcSt,sizeof(g15SlpcSt));
  IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70Cls",g15E8Cls,sizeof(g15E8Cls));
  IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70Cat",g15E8CatLog,sizeof(g15E8CatLog));
  IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70SemW",g15SemW,sizeof(g15SemW));
@@ -6563,7 +6658,8 @@ static void g15Ads70Build(void *guc,volatile uint8_t *mmio) {
  const uint32_t rcsCtx=14*P, xcsCtx=2*P, skip=P+80*4;
  const uint32_t goldOff=al(sizeof(G15GucAdsBlob70)), goldSz=rcsCtx+3*xcsCtx;
  const uint32_t klvOff=al(goldOff+goldSz), regOff=klvOff+P, capOff=regOff+2*P, privOff=capOff+P, privSz=al(g15Guc70Priv);
- const uint32_t logOff=privOff+privSz, logSz=P+0x10000+0x2000+0x100000, ctbOff=logOff+logSz, total=ctbOff+0x6000;
+ const uint32_t logOff=privOff+privSz, logSz=P+0x10000+0x2000+0x100000, ctbOff=logOff+logSz, slpcOff=ctbOff+0x6000;
+ const uint32_t total=slpcOff+(g15Slpc()?0x2000U:0U);   // SLPC (04/12): slpc_shared_data (8 KB) depois do CTB
  auto buf=g15SmbWithOptions(*reinterpret_cast<void **>(accel+0x150),total,2,0);
  if(!buf){rec[9]=3;return;}
  auto va=reinterpret_cast<uint8_t *>(g15SmbVa(buf)); const uint64_t gva=g15MbGpuVa(buf);
@@ -6647,6 +6743,7 @@ static void g15Ads70Build(void *guc,volatile uint8_t *mmio) {
  b->ads.private_data=base+privOff;
  g15Guc70LogVa=reinterpret_cast<volatile uint32_t *>(va+logOff);
  g15Guc70CtbVa=reinterpret_cast<volatile uint32_t *>(va+ctbOff); g15Guc70CtbG=base+ctbOff;   // etapa 2: CTB 70 (24K)
+ if(g15Slpc()){g15SlpcVa=reinterpret_cast<volatile uint32_t *>(va+slpcOff); g15SlpcG=base+slpcOff;}
  // DEVID = (device << 16) | revisao, do IOPCIDevice
  uint32_t devid=0xA78B0000U;
  if(auto pci=OSDynamicCast(IOPCIDevice,reinterpret_cast<IOService *>(accel)->getProvider()))
@@ -6665,6 +6762,7 @@ static void g15Ads70Build(void *guc,volatile uint8_t *mmio) {
  // 0x0100003E): ENABLE_LITE_RESTORE (bit 4; o Xe liga sempre) e DISABLE_MULTI_QUEUE (bit 24; o Xe liga no GuC < 70.66, o
  // nosso e 70.49.5). Sem SLPC (governador proprio). -wex-g15-guc70-nolite / -wex-g15-guc70-multiq desligam cada um.
  prm[2]=(checkKernelArgument("-wex-g15-guc70-nolite")?0U:(1U<<4))|(checkKernelArgument("-wex-g15-guc70-multiq")?0U:(1U<<24));
+ if(g15Slpc())prm[2]|=1U<<2;                                    // SLPC (04/12): GUC_CTL_ENABLE_SLPC, como o Windows
  prm[3]=0;                                                      // DEBUG: verbosidade baixa, log ligado
  prm[4]=(base>>12)<<1;                                          // ADS
  prm[5]=devid;                                                  // DEVID
@@ -9579,7 +9677,7 @@ bool XE::xelpInstallHostRPS(KernelPatcher &patcher,size_t index,mach_vm_address_
     if(ready) {   // G15 #176: governador pela atividade (ligado por padrao)
         char arg[8];
         if(PE_parse_boot_argn("-wex-g15-gtgov-off",arg,sizeof(arg)))g15GtGov=0;
-        sysctl_register_oid(&sysctl__debug_g15gtgov);sysctl_register_oid(&sysctl__debug_g15gtgov_info);sysctl_register_oid(&sysctl__debug_g15g70synsw);sysctl_register_oid(&sysctl__debug_g15g70synsw_info);sysctl_register_oid(&sysctl__debug_g15g70arb_info);sysctl_register_oid(&sysctl__debug_g15g70inh_info);sysctl_register_oid(&sysctl__debug_g15g70sba_info);sysctl_register_oid(&sysctl__debug_g15g70sba_dump);sysctl_register_oid(&sysctl__debug_g15g70fin_info);sysctl_register_oid(&sysctl__debug_g15g70resid_info);sysctl_register_oid(&sysctl__debug_g15g70psmi_info);
+        sysctl_register_oid(&sysctl__debug_g15gtgov);sysctl_register_oid(&sysctl__debug_g15g70slpc_info);sysctl_register_oid(&sysctl__debug_g15gtgov_info);sysctl_register_oid(&sysctl__debug_g15g70synsw);sysctl_register_oid(&sysctl__debug_g15g70synsw_info);sysctl_register_oid(&sysctl__debug_g15g70arb_info);sysctl_register_oid(&sysctl__debug_g15g70inh_info);sysctl_register_oid(&sysctl__debug_g15g70sba_info);sysctl_register_oid(&sysctl__debug_g15g70sba_dump);sysctl_register_oid(&sysctl__debug_g15g70fin_info);sysctl_register_oid(&sysctl__debug_g15g70resid_info);sysctl_register_oid(&sysctl__debug_g15g70psmi_info);
     }
     return ready;
 }
@@ -17923,7 +18021,8 @@ bool XE::processKextFull(KernelPatcher &patcher, size_t index, mach_vm_address_t
    // frequencia: a GT ficava em RPn (300 MHz) com carga (Geekbench parado no compute). O mesmo governador do host serve
    // (ocupacao pelo contador do RC6). -wex-g15-guc70-norps volta ao stub.
    if(tglAcceleratorRequested && (checkKernelArgument("-disablegfxfirmware") ||
-      (checkKernelArgument("-wex-g15-guc70") && !checkKernelArgument("-wex-g15-guc70-norps"))) &&
+      (checkKernelArgument("-wex-g15-guc70") && !checkKernelArgument("-wex-g15-guc70-norps") &&
+       !checkKernelArgument("-wex-g15-guc70-slpc"))) &&   // SLPC (04/12): frequencia do GuC, pmNotify fica no stub
       !checkKernelArgument("-wex-no-host-rps")) {
     const bool ready=xelpInstallHostRPS(patcher,index,address,size);
     IORegistryEntry::getRegistryRoot()->setProperty("TGLHostRPSReady",ready);
