@@ -6065,21 +6065,80 @@ static volatile uint32_t *g15Pl1Reg() {
  g15Pl1Va=reinterpret_cast<volatile uint32_t *>(g15Pl1Map->getVirtualAddress()); g15Pl1Orig=g15Pl1Va[0];
  return g15Pl1Va;
 }
+// PL1 automatico (04/12, decisao do usuario): na tomada 157 W (como o Windows), na bateria o valor do BIOS (55 W = TDP).
+// Fonte = ExternalConnected do IOPMPowerSource (AppleSmartBattery), lido a cada 5 s (o servico so e publicado no boot,
+// como no IntelHybridCores); a cada volta, se o PL1 do MCHBAR nao for o alvo (troca de fonte, despertar), grava de novo.
+// Independe do governador. Boot-args: wexg15pl1=<bat>,<ac> (W; 0 = valor do BIOS), -wex-g15-pl1-off desliga.
+// debug.g15pl1: leitura = PL1 atual em W; gravar N (10..200) = manual (o automatico para ate -1), 0 = BIOS + manual,
+// -1 = volta ao automatico. debug.g15pl1_info: auto, fonte, alvo, gravacoes, regravacoes (alguem mudou), ultimo visto.
+static IOService *g15Pl1Src {}; static thread_call_t g15Pl1Tc {};
+static int g15Pl1Auto=1, g15Pl1Bat=0, g15Pl1Ac=157, g15Pl1Ac_=-1;
+static uint32_t g15Pl1St[4] {};   // gravacoes, regravacoes, ultimo PL1 visto (W), voltas
+static void g15Pl1Set(volatile uint32_t *p,int w) {
+ const uint32_t v=w?((p[0]&~0x7FFFU)|(static_cast<uint32_t>(w*8)&0x7FFF)|0x8000U):g15Pl1Orig;
+ p[0]=v;
+}
+static void g15Pl1Check() {
+ ++g15Pl1St[3];
+ if(!g15Pl1Auto || !g15Pl1Src)return;
+ auto conn=OSDynamicCast(OSBoolean,g15Pl1Src->getProperty("ExternalConnected"));
+ if(!conn)return;
+ auto p=g15Pl1Reg(); if(!p || (p[1]&0x80000000U))return;
+ const int ac=conn->isTrue()?1:0, w=ac?g15Pl1Ac:g15Pl1Bat;
+ const uint32_t want=w?static_cast<uint32_t>(w*8):(g15Pl1Orig&0x7FFF);
+ const uint32_t cur=p[0]&0x7FFF; g15Pl1St[2]=cur/8;
+ const bool same=ac==g15Pl1Ac_; g15Pl1Ac_=ac;
+ if(cur==want && (p[0]&0x8000U))return;
+ if(same)++g15Pl1St[1];   // mesma fonte e o valor mudou: alguem regravou
+ g15Pl1Set(p,w); ++g15Pl1St[0]; g15Pl1St[2]=(p[0]&0x7FFF)/8;
+}
+static void g15Pl1Tick(thread_call_param_t,thread_call_param_t) {
+ g15Pl1Check();
+ uint64_t dl; clock_interval_to_deadline(5,kSecondScale,&dl); thread_call_enter_delayed(g15Pl1Tc,dl);
+}
+static bool g15Pl1SrcPub(void *,void *,IOService *svc,IONotifier *) {
+ if(!svc || g15Pl1Src)return true;
+ svc->retain(); g15Pl1Src=svc;
+ if(g15Pl1Tc)thread_call_enter(g15Pl1Tc);
+ return true;
+}
 static int g15Pl1Sysctl SYSCTL_HANDLER_ARGS {
  (void)arg1;(void)arg2;
  // leitura pelo espelho do MCHBAR na GPU (0x1459A0); o MCHBAR fisico so e mapeado para gravar
  int v=g15HangMmio?static_cast<int>((*reinterpret_cast<volatile uint32_t *>(g15HangMmio+0x1459A0)&0x7FFF)/8):-1;
  const int e=sysctl_handle_int(oidp,&v,0,req);
  if(e || !req->newptr)return e;
+ if(v==-1){g15Pl1Auto=1;g15Pl1Ac_=-1;g15Pl1Check();return 0;}
  auto p=g15Pl1Reg();
  if(!p)return ENXIO;
  if(p[1]&0x80000000U)return EPERM;                                     // travado
- if(v==0){p[0]=g15Pl1Orig;return 0;}
- if(v<10 || v>200)return EINVAL;
- p[0]=(p[0]&~0x7FFFU)|(static_cast<uint32_t>(v*8)&0x7FFF)|0x8000U;    // PL1 + enable
+ if(v!=0 && (v<10 || v>200))return EINVAL;
+ g15Pl1Auto=0; g15Pl1Set(p,v);
  return 0;
 }
+static int g15Pl1InfoSysctl SYSCTL_HANDLER_ARGS {
+ (void)arg1;(void)arg2;
+ char t[200];
+ snprintf(t,sizeof(t),"auto %d | fonte %s | bat %d ac %d W (0 = BIOS %u W) | pl1 agora %u W | gravacoes %u regravacoes %u voltas %u",
+  g15Pl1Auto,g15Pl1Ac_<0?"?":g15Pl1Ac_?"tomada":"bateria",g15Pl1Bat,g15Pl1Ac,(g15Pl1Orig&0x7FFF)/8,
+  g15HangMmio?(*reinterpret_cast<volatile uint32_t *>(g15HangMmio+0x1459A0)&0x7FFF)/8:0,g15Pl1St[0],g15Pl1St[1],g15Pl1St[3]);
+ return sysctl_handle_string(oidp,t,0,req);
+}
 SYSCTL_PROC(_debug,OID_AUTO,g15pl1,CTLTYPE_INT|CTLFLAG_RW|CTLFLAG_LOCKED,nullptr,0,g15Pl1Sysctl,"I","");
+SYSCTL_PROC(_debug,OID_AUTO,g15pl1_info,CTLTYPE_STRING|CTLFLAG_RD|CTLFLAG_LOCKED,nullptr,0,g15Pl1InfoSysctl,"A","");
+static void g15Pl1Start() {
+ static bool done=false; if(done)return; done=true;
+ sysctl_register_oid(&sysctl__debug_g15pl1); sysctl_register_oid(&sysctl__debug_g15pl1_info);
+ if(checkKernelArgument("-wex-g15-pl1-off")){g15Pl1Auto=0;return;}
+ char arg[16] {}; int b=0,a=0;
+ if(PE_parse_boot_argn("wexg15pl1",arg,sizeof(arg))) {
+  const char *q=arg; b=0; while(*q>='0'&&*q<='9')b=b*10+(*q++-'0');
+  if(*q==','){++q; a=0; while(*q>='0'&&*q<='9')a=a*10+(*q++-'0');
+   if((!b || (b>=10&&b<=200)) && (!a || (a>=10&&a<=200))){g15Pl1Bat=b;g15Pl1Ac=a;}}
+ }
+ g15Pl1Tc=thread_call_allocate(g15Pl1Tick,nullptr);
+ if(g15Pl1Tc)IOService::addMatchingNotification(gIOFirstPublishNotification,IOService::serviceMatching("IOPMPowerSource"),g15Pl1SrcPub,nullptr,nullptr,0);
+}
 SYSCTL_PROC(_debug,OID_AUTO,g15ocmbox,CTLTYPE_INT|CTLFLAG_RW|CTLFLAG_LOCKED,nullptr,0,g15OcSysctl,"I","");
 SYSCTL_PROC(_debug,OID_AUTO,g15ocmbox_info,CTLTYPE_STRING|CTLFLAG_RD|CTLFLAG_LOCKED,nullptr,0,g15OcInfoSysctl,"A","");
 static void g15E6RpsFire(thread_call_param_t,thread_call_param_t) {
@@ -8792,6 +8851,7 @@ static void g15PsrInit(uint32_t mode) {
  sysctl_register_oid(&sysctl__debug_g15dmc);
  sysctl_register_oid(&sysctl__debug_g15psr);sysctl_register_oid(&sysctl__debug_g15psr_info);
  sysctl_register_oid(&sysctl__debug_g15psr_sink);sysctl_register_oid(&sysctl__debug_g15reg);sysctl_register_oid(&sysctl__debug_g15dpcd);
+ g15Pl1Start();   // PL1 automatico (04/12)
  SYSLOG("igfx","G15PSR pronto modo=0x%x",mode);
 }
 
@@ -9770,7 +9830,7 @@ void XE::xelpLoadDisplayPool(IOService *provider) {
 // trocado e os sysctls sumiam).
 static void g15RegSysctls() {
  static bool done=false; if(done)return; done=true;
- sysctl_register_oid(&sysctl__debug_g15pl1); sysctl_register_oid(&sysctl__debug_g15ocmbox);sysctl_register_oid(&sysctl__debug_g15ocmbox_info);
+ g15Pl1Start(); sysctl_register_oid(&sysctl__debug_g15ocmbox);sysctl_register_oid(&sysctl__debug_g15ocmbox_info);
  sysctl_register_oid(&sysctl__debug_g15gtgov);sysctl_register_oid(&sysctl__debug_g15g70slpc_info);sysctl_register_oid(&sysctl__debug_g15gtgov_info);sysctl_register_oid(&sysctl__debug_g15g70synsw);sysctl_register_oid(&sysctl__debug_g15g70synsw_info);sysctl_register_oid(&sysctl__debug_g15g70arb_info);sysctl_register_oid(&sysctl__debug_g15g70inh_info);sysctl_register_oid(&sysctl__debug_g15g70sba_info);sysctl_register_oid(&sysctl__debug_g15g70sba_dump);sysctl_register_oid(&sysctl__debug_g15g70fin_info);sysctl_register_oid(&sysctl__debug_g15g70resid_info);sysctl_register_oid(&sysctl__debug_g15g70psmi_info);
 }
 
