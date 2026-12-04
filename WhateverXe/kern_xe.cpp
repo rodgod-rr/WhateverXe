@@ -6008,6 +6008,40 @@ static thread_call_t g15E6RpsCall {};
 // 8b: +13 GEN6_RP_STATE_LIMITS (MCHBAR 0x145994: teto de razao da GT dado pelo BIOS/pcode, bits 7:0 em 50 MHz).
 static uint32_t g15E6Rps[14] {};
 static uint64_t g15Rdmsr(uint32_t m) {uint32_t lo,hi;__asm__ volatile("rdmsr":"=a"(lo),"=d"(hi):"c"(m));return (static_cast<uint64_t>(hi)<<32)|lo;}
+// Teto de 1200 MHz (04/12): leitura pela caixa de correio OC (MSR 0x150), so sob pedido do root:
+// sudo sysctl -w debug.g15ocmbox=1, depois sysctl debug.g15ocmbox_info. Por plano (0 nucleos, 1 GT, 2 cache):
+// cmd 0x16 = ler IccMax (bits 9:0 em 1/4 A; throttled/throttlestop-linux), cmd 0x10 = ler V/F (razao max 7:0, alvo
+// 19:8 em 1/1024 V, modo 20, offset 31:21 com sinal / 1,024 mV). Pedido = bit 63 | cmd << 32 | plano << 40; espera o
+// bit 63 cair (ate 1 ms); resposta: codigo de conclusao nos bits 39:32 (0 = ok). So comandos de leitura; nada e gravado.
+static uint64_t g15OcRes[3][2] {}; static uint32_t g15OcN {};
+static uint64_t g15OcCmd(uint32_t cmd,uint32_t plane) {
+ const uint64_t v=(1ULL<<63)|(static_cast<uint64_t>(cmd&0xFF)<<32)|(static_cast<uint64_t>(plane&7)<<40);
+ __asm__ volatile("wrmsr"::"c"(0x150U),"a"(static_cast<uint32_t>(v)),"d"(static_cast<uint32_t>(v>>32)));
+ uint64_t r=0; for(int i=0;i<1000;++i){r=g15Rdmsr(0x150);if(!(r>>63))break;IODelay(1);}
+ return r;
+}
+static int g15OcSysctl SYSCTL_HANDLER_ARGS {
+ (void)arg1;(void)arg2; int v=0; const int e=sysctl_handle_int(oidp,&v,0,req);
+ if(e || !req->newptr || v!=1)return e;
+ for(uint32_t p=0;p<3;++p){g15OcRes[p][0]=g15OcCmd(0x16,p);g15OcRes[p][1]=g15OcCmd(0x10,p);}
+ ++g15OcN; return 0;
+}
+static int g15OcInfoSysctl SYSCTL_HANDLER_ARGS {
+ (void)arg1;(void)arg2;
+ static const char *nm[3] {"nucleos","GT","cache"};
+ char t[600]; size_t L=0; t[0]=0;
+ L+=snprintf(t+L,sizeof(t)-L,"leituras %u",g15OcN);
+ for(int p=0;p<3 && L<sizeof(t);++p) {
+  const uint64_t a=g15OcRes[p][0], b=g15OcRes[p][1];
+  const uint32_t q=static_cast<uint32_t>(a&0x3FF); int off=static_cast<int>((b>>21)&0x7FF); if(off>=0x400)off-=0x800;
+  L+=snprintf(t+L,sizeof(t)-L," | %s iccmax %u.%02u A (st %02x raw %016llx) razao %u alvo %u mV modo %u offset %d mV (st %02x raw %016llx)",
+   nm[p],q/4,(q%4)*25,static_cast<uint32_t>((a>>32)&0xFF),a,static_cast<uint32_t>(b&0xFF),static_cast<uint32_t>(((b>>8)&0xFFF)*1000/1024),
+   static_cast<uint32_t>((b>>20)&1),off*1000/1024,static_cast<uint32_t>((b>>32)&0xFF),b);
+ }
+ return sysctl_handle_string(oidp,t,0,req);
+}
+SYSCTL_PROC(_debug,OID_AUTO,g15ocmbox,CTLTYPE_INT|CTLFLAG_RW|CTLFLAG_LOCKED,nullptr,0,g15OcSysctl,"I","");
+SYSCTL_PROC(_debug,OID_AUTO,g15ocmbox_info,CTLTYPE_STRING|CTLFLAG_RD|CTLFLAG_LOCKED,nullptr,0,g15OcInfoSysctl,"A","");
 static void g15E6RpsFire(thread_call_param_t,thread_call_param_t) {
  auto m=g15HangMmio;
  if(m && g15GtGov) {
@@ -9696,6 +9730,7 @@ void XE::xelpLoadDisplayPool(IOService *provider) {
 // trocado e os sysctls sumiam).
 static void g15RegSysctls() {
  static bool done=false; if(done)return; done=true;
+ sysctl_register_oid(&sysctl__debug_g15ocmbox);sysctl_register_oid(&sysctl__debug_g15ocmbox_info);
  sysctl_register_oid(&sysctl__debug_g15gtgov);sysctl_register_oid(&sysctl__debug_g15g70slpc_info);sysctl_register_oid(&sysctl__debug_g15gtgov_info);sysctl_register_oid(&sysctl__debug_g15g70synsw);sysctl_register_oid(&sysctl__debug_g15g70synsw_info);sysctl_register_oid(&sysctl__debug_g15g70arb_info);sysctl_register_oid(&sysctl__debug_g15g70inh_info);sysctl_register_oid(&sysctl__debug_g15g70sba_info);sysctl_register_oid(&sysctl__debug_g15g70sba_dump);sysctl_register_oid(&sysctl__debug_g15g70fin_info);sysctl_register_oid(&sysctl__debug_g15g70resid_info);sysctl_register_oid(&sysctl__debug_g15g70psmi_info);
 }
 
