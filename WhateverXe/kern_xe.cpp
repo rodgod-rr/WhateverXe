@@ -5179,10 +5179,10 @@ static bool g15SbaWalk(uint64_t pml4,uint64_t va,uint64_t &pa) {   // como o g15
  if(!g15SbaRd64((e&M)+idx*8,e) || !(e&1))return false;
  pa=ips?(e&0x0000FFFFFFFF0000ULL)+(va&0xFFFFULL):(e&M)+(va&0xFFFULL); return true;
 }
-static int g15SbaOn=-1; static uint32_t g15SbaN[8] {};
+static int g15SbaOn=-1; static uint32_t g15SbaN[8] {}; static uint32_t g15SbaS[2] {}, g15SbaD[4][35] {};
 static void g15SbaBatch(uint64_t pml4,uint64_t va) {
  ++g15SbaN[0];
- if((va&3) || (va&0xFFF)+64*4>4096){++g15SbaN[6];return;}
+ if((va&3) || (va&0xFFF)+27*4>4096){++g15SbaN[6];return;}   // v8h35c: so precisa dos 26 dw do comeco na pagina
  uint64_t pa=0; if(!g15SbaWalk(pml4,va&~0xFFFULL,pa)){++g15SbaN[5];return;}
  auto md=IOMemoryDescriptor::withPhysicalAddress(static_cast<IOPhysicalAddress>(pa&~0xFFFULL),4096,kIODirectionInOut);
  if(!md){++g15SbaN[5];return;}
@@ -5190,8 +5190,17 @@ static void g15SbaBatch(uint64_t pml4,uint64_t va) {
  if(!mp){md->release();++g15SbaN[5];return;}
  auto pg=reinterpret_cast<volatile uint32_t *>(mp->getVirtualAddress());
  const uint32_t bo=static_cast<uint32_t>(va&0xFFF)/4, room=1024-bo; volatile uint32_t *b=pg+bo;
- for(uint32_t i=0;i<64;i+=16)g15Clf(b+i);
+ const uint32_t nv=room<64?room:64;
+ for(uint32_t i=0;i<nv;i+=16)g15Clf(b+i);
  __asm__ volatile("mfence":::"memory");
+ {   // v8h35c: amostra dos batches com PIPELINE_SELECT de midia ou SBA nos 1os dw (antes de mexer)
+  bool hit=false; for(uint32_t i=0;i<nv && !hit;++i)if(b[i]==0x69041301U || b[i]==0x6101000eU)hit=true;
+  if(hit) {
+   ++g15SbaS[0]; const uint32_t k=g15SbaS[1]<4?g15SbaS[1]++:3;
+   auto &o=g15SbaD[k]; o[0]=static_cast<uint32_t>(va); o[1]=static_cast<uint32_t>(va>>32); o[2]=nv;
+   for(uint32_t i=0;i<32;++i)o[3+i]=i<nv?b[i]:0xDEADDEADU;
+  }
+ }
  const bool noop=b[0]==0 && b[1]==0 && b[2]==0, lri=b[0]==0x11000001U;
  if(b[0]==0x7a000004U && b[6]==0x69041310U)++g15SbaN[3];
  else if(lri && b[3]==0x7a000004U && b[9]==0x69041310U)++g15SbaN[3];
@@ -5254,6 +5263,18 @@ static int g15SbaInfoSysctl SYSCTL_HANDLER_ARGS {   // v8h35
   g15SbaOn,g15SbaN[0],g15SbaN[1],g15SbaN[2],g15SbaN[3],g15SbaN[4],g15SbaN[5],g15SbaN[6],g15SbaN[7]);
  return sysctl_handle_string(oidp,t,0,req);
 }
+static int g15SbaDumpSysctl SYSCTL_HANDLER_ARGS {   // v8h35c: 4 amostras (va, dw na pagina, 32 dw)
+ (void)arg1;(void)arg2;
+ static char t[1600]; size_t u=0;
+ u+=snprintf(t+u,sizeof(t)-u,"com_ps_ou_sba %u\n",g15SbaS[0]);
+ for(uint32_t k=0;k<g15SbaS[1] && k<4;++k) {
+  auto &o=g15SbaD[k]; u+=snprintf(t+u,sizeof(t)-u,"va %x%08x n %u:",o[1],o[0],o[2]);
+  for(int i=0;i<32 && u<sizeof(t)-12;++i)u+=snprintf(t+u,sizeof(t)-u," %08x",o[3+i]);
+  if(u<sizeof(t)-2)u+=snprintf(t+u,sizeof(t)-u,"\n");
+ }
+ return sysctl_handle_string(oidp,t,0,req);
+}
+SYSCTL_PROC(_debug,OID_AUTO,g15g70sba_dump,CTLTYPE_STRING|CTLFLAG_RD|CTLFLAG_LOCKED,nullptr,0,g15SbaDumpSysctl,"A","");
 SYSCTL_PROC(_debug,OID_AUTO,g15g70sba_info,CTLTYPE_STRING|CTLFLAG_RD|CTLFLAG_LOCKED,nullptr,0,g15SbaInfoSysctl,"A","");
 // G15 GuC 70 v8h27 (03/12): coerencia CPU->GPU. A Apple (doador ICL) escreve a imagem do contexto novo e o anel pela CPU;
 // o i915 faz flush explicito da imagem depois de prepara-la (lrc_init_state/__i915_gem_object_flush_map) e o anel e WC.
@@ -9453,7 +9474,7 @@ bool XE::xelpInstallHostRPS(KernelPatcher &patcher,size_t index,mach_vm_address_
     if(ready) {   // G15 #176: governador pela atividade (ligado por padrao)
         char arg[8];
         if(PE_parse_boot_argn("-wex-g15-gtgov-off",arg,sizeof(arg)))g15GtGov=0;
-        sysctl_register_oid(&sysctl__debug_g15gtgov);sysctl_register_oid(&sysctl__debug_g15gtgov_info);sysctl_register_oid(&sysctl__debug_g15g70synsw);sysctl_register_oid(&sysctl__debug_g15g70synsw_info);sysctl_register_oid(&sysctl__debug_g15g70arb_info);sysctl_register_oid(&sysctl__debug_g15g70inh_info);sysctl_register_oid(&sysctl__debug_g15g70sba_info);sysctl_register_oid(&sysctl__debug_g15g70resid_info);sysctl_register_oid(&sysctl__debug_g15g70psmi_info);
+        sysctl_register_oid(&sysctl__debug_g15gtgov);sysctl_register_oid(&sysctl__debug_g15gtgov_info);sysctl_register_oid(&sysctl__debug_g15g70synsw);sysctl_register_oid(&sysctl__debug_g15g70synsw_info);sysctl_register_oid(&sysctl__debug_g15g70arb_info);sysctl_register_oid(&sysctl__debug_g15g70inh_info);sysctl_register_oid(&sysctl__debug_g15g70sba_info);sysctl_register_oid(&sysctl__debug_g15g70sba_dump);sysctl_register_oid(&sysctl__debug_g15g70resid_info);sysctl_register_oid(&sysctl__debug_g15g70psmi_info);
     }
     return ready;
 }
