@@ -5151,6 +5151,110 @@ static void g15ArbFix(const G15E4Ctx *e,uint32_t from,uint32_t to) {
  }
  if(!any)++g15ArbN[3];
 }
+// G15 GuC 70 v8h35 (03/12): Wa_1607854226 (TGL/RKL/ADL/RPL; Mesa anv genX_cmd_buffer.c: STATE_BASE_ADDRESS so no pipeline
+// 3D). Todo batch que trava e o de midia do VADriver (funcao 0x2c84a): [LRI 3 dw ou 3 NOOP][PIPE_CONTROL 7a000004 (6)]
+// [PIPELINE_SELECT midia 69041301][SBA 6101000e (16)][MEDIA_VFE_STATE ...]: SBA emitido com o pipeline em MIDIA. Aqui, no
+// envio do RCS: segue o BB_START PPGTT de 1o nivel do trecho novo do anel, caminha a PPGTT (PML4 = 0x2270/0x2274 da imagem)
+// e reescreve para [..][PIPE_CONTROL][PIPELINE_SELECT 3D 69041310][SBA][PIPELINE_SELECT midia 69041301][..].
+//   3 NOOP no inicio: cabe no lugar (PC, PS3D, SBA, PSm, 2 NOOP). LRI no inicio (aplicar-l3): +1 dw, o resto do batch ate o
+//   BB_END anda 4 bytes (so se os 2 dw depois do BB_END forem 0 e couber na pagina).
+// -wex-g15-guc70-nosbawa desliga. g15SbaN: 0 batches vistos, 1 reescritos no lugar, 2 reescritos com deslocamento,
+// 3 ja reescritos, 4 outro padrao, 5 PPGTT sem mapa, 6 deslocamento recusado, 7 sem PML4.
+static bool g15SbaRd64(uint64_t pa,uint64_t &v) {   // leitura fisica de 8 bytes (so leitura)
+ if(!pa || (pa&7) || pa>=(1ULL<<46))return false;
+ auto md=IOMemoryDescriptor::withPhysicalAddress(static_cast<IOPhysicalAddress>(pa&~0xFFFULL),4096,kIODirectionIn);
+ if(!md)return false;
+ auto m=md->createMappingInTask(kernel_task,0,kIOMapAnywhere|kIOMapReadOnly|kIOMapDefaultCache); md->release();
+ if(!m)return false;
+ v=*reinterpret_cast<volatile uint64_t *>(m->getVirtualAddress()+(pa&0xFFF)); m->release(); return true;
+}
+static bool g15SbaWalk(uint64_t pml4,uint64_t va,uint64_t &pa) {   // como o g15PpgttWalk (1G, 2M, PT de 64K)
+ const uint64_t M=0x0000FFFFFFFFF000ULL; uint64_t e;
+ if(!g15SbaRd64((pml4&M)+((va>>39)&511)*8,e) || !(e&1))return false;
+ if(!g15SbaRd64((e&M)+((va>>30)&511)*8,e) || !(e&1))return false;
+ if(e&0x80){pa=(e&0x0000FFFFC0000000ULL)+(va&0x3FFFFFFFULL);return true;}
+ if(!g15SbaRd64((e&M)+((va>>21)&511)*8,e) || !(e&1))return false;
+ if(e&0x80){pa=(e&0x0000FFFFFFE00000ULL)+(va&0x1FFFFFULL);return true;}
+ const bool ips=(e&0x800)!=0; uint32_t idx=(va>>12)&511; if(ips)idx&=~15U;
+ if(!g15SbaRd64((e&M)+idx*8,e) || !(e&1))return false;
+ pa=ips?(e&0x0000FFFFFFFF0000ULL)+(va&0xFFFFULL):(e&M)+(va&0xFFFULL); return true;
+}
+static int g15SbaOn=-1; static uint32_t g15SbaN[8] {};
+static void g15SbaBatch(uint64_t pml4,uint64_t va) {
+ ++g15SbaN[0];
+ if((va&3) || (va&0xFFF)+64*4>4096){++g15SbaN[6];return;}
+ uint64_t pa=0; if(!g15SbaWalk(pml4,va&~0xFFFULL,pa)){++g15SbaN[5];return;}
+ auto md=IOMemoryDescriptor::withPhysicalAddress(static_cast<IOPhysicalAddress>(pa&~0xFFFULL),4096,kIODirectionInOut);
+ if(!md){++g15SbaN[5];return;}
+ auto mp=md->createMappingInTask(kernel_task,0,kIOMapAnywhere|kIOMapDefaultCache);
+ if(!mp){md->release();++g15SbaN[5];return;}
+ auto pg=reinterpret_cast<volatile uint32_t *>(mp->getVirtualAddress());
+ const uint32_t bo=static_cast<uint32_t>(va&0xFFF)/4, room=1024-bo; volatile uint32_t *b=pg+bo;
+ for(uint32_t i=0;i<64;i+=16)g15Clf(b+i);
+ __asm__ volatile("mfence":::"memory");
+ const bool noop=b[0]==0 && b[1]==0 && b[2]==0, lri=b[0]==0x11000001U;
+ if(b[0]==0x7a000004U && b[6]==0x69041310U)++g15SbaN[3];
+ else if(lri && b[3]==0x7a000004U && b[9]==0x69041310U)++g15SbaN[3];
+ else if((!noop && !lri) || b[3]!=0x7a000004U || b[9]!=0x69041301U || b[10]!=0x6101000eU)++g15SbaN[4];
+ else if(noop) {
+  uint32_t pc[6],sba[16]; for(int i=0;i<6;++i)pc[i]=b[3+i]; for(int i=0;i<16;++i)sba[i]=b[10+i];
+  for(int i=0;i<6;++i)b[i]=pc[i];
+  b[6]=0x69041310U; for(int i=0;i<16;++i)b[7+i]=sba[i]; b[23]=0x69041301U; b[24]=0; b[25]=0;
+  for(uint32_t i=0;i<26;i+=8)g15Clf(b+i); g15Clf(b+25);
+  __asm__ volatile("mfence":::"memory"); ++g15SbaN[1];
+ } else {
+  uint32_t k=26, end=0;   // o resto (MEDIA_VFE_STATE em diante) ate o BB_END
+  while(k<room && k<200) {
+   const uint32_t d=b[k], ty=d>>29; uint32_t len;
+   if(d==0x05000000U){end=k;break;}
+   if(ty==0){const uint32_t op=(d>>23)&0x3F; len=op<0x10?1:(d&0xFF)+2;}
+   else if(ty==3)len=(d&0xFF)+2; else break;
+   k+=len;
+  }
+  if(!end || end+3>=room || b[end+1] || b[end+2])++g15SbaN[6];
+  else {
+   for(uint32_t i=end+1;i>26;--i)b[i]=b[i-1];
+   b[9]=0x69041310U; b[26]=0x69041301U;   // PSm saiu de 9 (vira PS3D); SBA fica em 10..25; o resto anda 1 dw
+   for(uint32_t i=0;i<=end+1;i+=8)g15Clf(b+i); g15Clf(b+end+1);
+   __asm__ volatile("mfence":::"memory"); ++g15SbaN[2];
+  }
+ }
+ mp->release(); md->release();
+}
+static void g15SbaFix(const G15E4Ctx *e,uint32_t from,uint32_t to) {
+ if(g15SbaOn<0)g15SbaOn=checkKernelArgument("-wex-g15-guc70-nosbawa")?0:1;
+ if(!g15SbaOn || e->cls!=0 || !e->cpu)return;
+ uint32_t sz=0; auto rg=g15E7Ring(e,sz); if(!rg || sz<0x1000 || (sz&(sz-1)))return;
+ uint32_t pp=from&(sz-1); const uint32_t end=to&(sz-1); uint32_t rem=(end+sz-pp)&(sz-1);
+ if(!rem)return;
+ auto at=[&](uint32_t j)->volatile uint32_t &{return rg[((pp+4*j)&(sz-1))/4];};
+ uint64_t pml4=0;
+ while(rem) {
+  const uint32_t d=at(0), ty=d>>29; uint32_t len=0, op=0xFF;
+  if(ty==0){op=(d>>23)&0x3F; len=op<0x10?1:(d&0xFF)+2;}
+  else if(ty==2 || ty==3)len=(d&0xFF)+2;
+  else break;
+  if(len*4>rem)break;
+  if(ty==0 && op==0x31 && (d&0x100) && !(d&(1U<<22)) && len==3) {
+   if(!pml4) {
+    uint32_t ql=0,qh=0; auto im=e->cpu+0x1000/4;
+    for(int j=1;j+1<0x80;++j){if(im[j]==0x2270U)ql=im[j+1]; else if(im[j]==0x2274U)qh=im[j+1];}
+    pml4=(static_cast<uint64_t>(qh)<<32)|ql;
+    if(!(pml4&~0xFFFULL)){++g15SbaN[7];return;}
+   }
+   g15SbaBatch(pml4,(static_cast<uint64_t>(at(2)&0xFFFF)<<32)|(at(1)&~3U));
+  }
+  pp=(pp+4*len)&(sz-1); rem-=4*len;
+ }
+}
+static int g15SbaInfoSysctl SYSCTL_HANDLER_ARGS {   // v8h35
+ (void)arg1;(void)arg2;
+ char t[160];
+ snprintf(t,sizeof(t),"on %d | batches %u | no_lugar %u | deslocados %u | ja %u | outro %u | sem_mapa %u | recusados %u | sem_pml4 %u",
+  g15SbaOn,g15SbaN[0],g15SbaN[1],g15SbaN[2],g15SbaN[3],g15SbaN[4],g15SbaN[5],g15SbaN[6],g15SbaN[7]);
+ return sysctl_handle_string(oidp,t,0,req);
+}
+SYSCTL_PROC(_debug,OID_AUTO,g15g70sba_info,CTLTYPE_STRING|CTLFLAG_RD|CTLFLAG_LOCKED,nullptr,0,g15SbaInfoSysctl,"A","");
 // G15 GuC 70 v8h27 (03/12): coerencia CPU->GPU. A Apple (doador ICL) escreve a imagem do contexto novo e o anel pela CPU;
 // o i915 faz flush explicito da imagem depois de prepara-la (lrc_init_state/__i915_gem_object_flush_map) e o anel e WC.
 // Aqui: no 1o envio de cada contexto, clflush da imagem inteira (LRC) e do anel inteiro; em todo envio, clflush do trecho
@@ -5531,6 +5635,7 @@ static uint64_t g15E4Submit(void *,uint32_t uk,const uint32_t *desc,uint32_t cs,
  g15SynSwFix(e,v8from,tail);   // v8h11
  g15PselFix(e,v8from,tail);    // v8h26
  g15ArbFix(e,v8from,tail);     // v8h31 (depois do Psel: ele procura o NOOP de alinhamento)
+ g15SbaFix(e,v8from,tail);     // v8h35 (Wa_1607854226 no batch de midia do VADriver)
  g15ClfCtx(e,lrc,lsz,false,v8from,tail);   // v8h27: trecho novo do anel
  if(g15SLOn())g15SLSubmit(e,v8from,tail,gc);   // v8d
  // v8h: espera de serializacao ainda nao satisfeita (ou contexto ja retido) -> o trecho fica no host: o tail nao vai a LRC
