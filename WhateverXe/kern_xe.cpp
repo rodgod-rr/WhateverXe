@@ -6040,6 +6040,44 @@ static int g15OcInfoSysctl SYSCTL_HANDLER_ARGS {
  }
  return sysctl_handle_string(oidp,t,0,req);
 }
+// Teto de 1200 MHz (04/12): teste do PL1 do pacote pelo MCHBAR (PKG_RAPL_LIMIT MMIO 0x59A0, bits 14:0 em 1/8 W, vale o
+// menor entre ele e o MSR 0x610). macOS: 55 W (= TDP); Windows: 157 W. sudo sysctl -w debug.g15pl1=<W> (10..200) grava,
+// =0 volta ao valor salvo; a leitura devolve o PL1 atual em W. MCHBAR = host bridge 0:0.0 cfg 0x48/0x4C. Nao grava se o
+// bit de trava (63) estiver ligado. O boot seguinte volta ao do BIOS.
+static volatile uint32_t *g15Pl1Va {}; static IOMemoryMap *g15Pl1Map {}; static uint32_t g15Pl1Orig {};
+static volatile uint32_t *g15Pl1Reg() {
+ if(g15Pl1Va)return g15Pl1Va;
+ IOPCIDevice *hb=nullptr;
+ if(auto it=IOService::getMatchingServices(IOService::serviceMatching("IOPCIDevice"))) {
+  while(auto o=it->getNextObject()){auto d=OSDynamicCast(IOPCIDevice,o);
+   if(d && !d->getBusNumber() && !d->getDeviceNumber() && !d->getFunctionNumber()){hb=d;hb->retain();break;}}
+  it->release();
+ }
+ if(!hb)return nullptr;
+ const uint64_t mb=((static_cast<uint64_t>(hb->configRead32(0x4C))<<32)|hb->configRead32(0x48));
+ hb->release();
+ if(!(mb&1))return nullptr;
+ const uint64_t pa=(mb&~0x7FFFULL)+0x59A0;
+ auto md=IOMemoryDescriptor::withAddressRange(pa,8,kIODirectionInOut|kIOMemoryMapperNone,kernel_task);
+ if(!md)return nullptr;
+ g15Pl1Map=md->createMappingInTask(kernel_task,0,kIOMapAnywhere|kIOMapInhibitCache); md->release();
+ if(!g15Pl1Map)return nullptr;
+ g15Pl1Va=reinterpret_cast<volatile uint32_t *>(g15Pl1Map->getVirtualAddress()); g15Pl1Orig=g15Pl1Va[0];
+ return g15Pl1Va;
+}
+static int g15Pl1Sysctl SYSCTL_HANDLER_ARGS {
+ (void)arg1;(void)arg2;
+ auto p=g15Pl1Reg();
+ int v=p?static_cast<int>((p[0]&0x7FFF)/8):-1;
+ const int e=sysctl_handle_int(oidp,&v,0,req);
+ if(e || !req->newptr || !p)return e;
+ if(p[1]&0x80000000U)return EPERM;                                     // travado
+ if(v==0){p[0]=g15Pl1Orig;return 0;}
+ if(v<10 || v>200)return EINVAL;
+ p[0]=(p[0]&~0x7FFFU)|(static_cast<uint32_t>(v*8)&0x7FFF)|0x8000U;    // PL1 + enable
+ return 0;
+}
+SYSCTL_PROC(_debug,OID_AUTO,g15pl1,CTLTYPE_INT|CTLFLAG_RW|CTLFLAG_LOCKED,nullptr,0,g15Pl1Sysctl,"I","");
 SYSCTL_PROC(_debug,OID_AUTO,g15ocmbox,CTLTYPE_INT|CTLFLAG_RW|CTLFLAG_LOCKED,nullptr,0,g15OcSysctl,"I","");
 SYSCTL_PROC(_debug,OID_AUTO,g15ocmbox_info,CTLTYPE_STRING|CTLFLAG_RD|CTLFLAG_LOCKED,nullptr,0,g15OcInfoSysctl,"A","");
 static void g15E6RpsFire(thread_call_param_t,thread_call_param_t) {
@@ -9730,7 +9768,7 @@ void XE::xelpLoadDisplayPool(IOService *provider) {
 // trocado e os sysctls sumiam).
 static void g15RegSysctls() {
  static bool done=false; if(done)return; done=true;
- sysctl_register_oid(&sysctl__debug_g15ocmbox);sysctl_register_oid(&sysctl__debug_g15ocmbox_info);
+ sysctl_register_oid(&sysctl__debug_g15pl1); sysctl_register_oid(&sysctl__debug_g15ocmbox);sysctl_register_oid(&sysctl__debug_g15ocmbox_info);
  sysctl_register_oid(&sysctl__debug_g15gtgov);sysctl_register_oid(&sysctl__debug_g15g70slpc_info);sysctl_register_oid(&sysctl__debug_g15gtgov_info);sysctl_register_oid(&sysctl__debug_g15g70synsw);sysctl_register_oid(&sysctl__debug_g15g70synsw_info);sysctl_register_oid(&sysctl__debug_g15g70arb_info);sysctl_register_oid(&sysctl__debug_g15g70inh_info);sysctl_register_oid(&sysctl__debug_g15g70sba_info);sysctl_register_oid(&sysctl__debug_g15g70sba_dump);sysctl_register_oid(&sysctl__debug_g15g70fin_info);sysctl_register_oid(&sysctl__debug_g15g70resid_info);sysctl_register_oid(&sysctl__debug_g15g70psmi_info);
 }
 
