@@ -4570,8 +4570,10 @@ static uint32_t g15GucRcSt[8] {};
 // GT e limita por OTHER (bit 8 do GT_PERF_LIMIT_REASONS). Teste: sudo sysctl -w debug.g15pg=0x7FFFF (o vigia de 1 s grava
 // com forcewake e regrava se alguem mudar); -1 = para de mexer (fica o valor atual); -wex-g15-pg liga no boot.
 // debug.g15pg_info: alvo, A210 e A0C4 vistos, gravacoes, regravacoes.
+// 04/12 B3/B4: com 0x7FFFF (render tambem) 1 ENGINE_FAILURE no RCS em 30 min (recuperado); com 0x7FFFE (render sempre
+// ligado) 0 em 30 min e a GT a 1450 do mesmo jeito (o teto vinha do PG de media/VDBOX). -wex-g15-pg grava 0x7FFFE.
 static int g15PgWant=-2; static uint32_t g15PgSt[5] {};
-static int g15PgGet() {if(g15PgWant==-2)g15PgWant=checkKernelArgument("-wex-g15-pg")?0x7FFFF:-1;return g15PgWant;}
+static int g15PgGet() {if(g15PgWant==-2)g15PgWant=checkKernelArgument("-wex-g15-pg")?0x7FFFE:-1;return g15PgWant;}
 static int g15PgSysctl SYSCTL_HANDLER_ARGS {
  (void)arg1;(void)arg2; int v=g15PgGet(); const int e=sysctl_handle_int(oidp,&v,0,req);
  if(e || !req->newptr)return e;
