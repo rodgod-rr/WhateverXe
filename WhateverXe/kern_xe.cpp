@@ -7525,6 +7525,7 @@ template<typename R> static void g15SemWSnap(int i,uint32_t b,uint32_t head,cons
 // 53 0xCEBC 54 RC_STATE 55 ack forcewake GT; 56/57 RCS id|cls<<16|st<<24, pid; 58/59 BCS; 60 ENGINE_FAILURE vistos
 // 61 G2H vistos 62 ultimo classe<<8|inst. Decodificar com tools/macos-guc70-hangregs.py.
 static uint32_t g15HrX[2][32] {};   // v8h30
+static uint32_t g15HrHw[2][64] {}, g15HrHwH[2][8] {}, g15HrLive[4+3072] {};   // v8h36
 static uint32_t g15Hr[2][64] {}; static uint32_t g15HrN {}; static uint32_t g15HrB[2][2][64] {}, g15HrBh[2][2][4] {};   // v8h12
 // v8h12 (02/12): o motor trava dentro de um batch GGTT (BBSTATE 0, BBADDR 0x40xxxxxx nas 4 fotos), perto do
 // BB_PER_CTX_PTR da imagem (0x402b1005). Copia 64 dw pela GGTT: PTE em BAR0+8 MB + (endereco >> 9), pagina fisica mapeada
@@ -7615,6 +7616,20 @@ template<class R> static void g15HrSnap(R r,const uint32_t *ccid) {
   for(int j=0;j<12;++j)x[j]=r(xo[j]);
   for(int j=0;j<12;++j)x[12+j]=r(0x2370+4*j);
   x[24]=g15V8h30[0]; x[25]=g15V8h30[1]; x[26]=g15ArbN[0]; x[27]=g15ArbN[1]; x[28]=g15ArbN[2]; x[29]=g15ArbN[3];
+ }
+ {   // v8h36: HWSP do RCS (HWS_PGA 0x2080): CSB completo no Gen11+ (dw 0x10..0x27 = 12 entradas, 0x2f = ponteiro de escrita)
+  const int bi=g15HrN>1?1:0; g15HrHwH[bi][4]=r(0x2080); g15HrHwH[bi][5]=r(0x23A0);
+  g15GgttCopy(g15HrHwH[bi][4]&~0xFFFU,g15HrHw[bi],g15HrHwH[bi]);
+ }
+ if(g15HrN==1) {   // v8h36: imagem VIVA (depois do save do HW) do contexto no motor, LRC+0x1000, 3072 dw
+  bzero(g15HrLive,sizeof(g15HrLive));
+  for(uint32_t k=0;k<g15E4TabN;++k) {
+   auto &o=g15E4Tab[k]; if(!o.st || !o.cpu || o.id!=(s[56]&0xFFFF) || o.cls!=0)continue;
+   g15E7Flush(o.cpu+0x1000/4,g15LcW*4);
+   g15HrLive[0]=o.id; g15HrLive[1]=o.pid; g15HrLive[2]=o.lrc; g15HrLive[3]=g15LcW;
+   for(uint32_t i=0;i<g15LcW;++i)g15HrLive[4+i]=o.cpu[0x1000/4+i];
+   break;
+  }
  }
  // v8h10: imagem (LRC) do contexto no RCS e dos contextos RCS ligados com trabalho pendente (quem deveria entrar). Por
  // contexto, 128 u32: 0 id|cls<<16|st<<24|no-motor<<31, 1 pid, 2 lrc, 3 d0, 4 ts, 5 head e 6 tail da imagem, 7 tamanho do
@@ -7957,6 +7972,9 @@ static void g15E7Fire(thread_call_param_t,thread_call_param_t) {
  g15E8Signal();   // etapa 8: stamps concluidos (desregistro, banimento) avisados a Apple, fora da trava
  if(g15HrN)IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70HangRegs",g15Hr,sizeof(g15Hr));   // v8h9
  if(g15HrN)IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70HangX",g15HrX,sizeof(g15HrX));   // v8h30
+ if(g15HrN){IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70HangHwsp",g15HrHw,sizeof(g15HrHw));
+  IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70HangHwspH",g15HrHwH,sizeof(g15HrHwH));
+  if(g15HrLive[3])IORegistryEntry::getRegistryRoot()->setProperty("G15LrcLive",g15HrLive,sizeof(g15HrLive));}   // v8h36
  if(g15LcSt[10])IORegistryEntry::getRegistryRoot()->setProperty("G15LrcHang",g15LcHang,sizeof(g15LcHang));   // v8h32
  g15LcPublish();
  if(g15HrN)IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70HangCtx",g15HrC,sizeof(g15HrC));   // v8h10
