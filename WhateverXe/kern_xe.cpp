@@ -4517,6 +4517,27 @@ static bool g15E8Off() {static int v=-1;if(v<0)v=checkKernelArgument("-wex-g15-g
 // Etapa 8b (02/12): so a conclusao de stamps no desregistro (g15E8DropStamp) desligada, o resto da etapa 8 fica
 static bool g15E8NoDrop() {static int v=-1;if(v<0)v=checkKernelArgument("-wex-g15-guc70-nodropstamp")?1:0;return v;}
 static uint64_t g15E8Now() {uint64_t n=0;absolutetime_to_nanoseconds(mach_absolute_time(),&n);return n;}
+// G15 GuC 70 v8h38 (03/12): traco passo a passo do RCS (e do GuC). Cada evento: 0 tempo (us, 32 bits), 1 tipo<<24|id,
+// 2 a1, 3 a2, 4 EXECLIST_LO, 5 EXECLIST_HI, 6 RING_HEAD, 7 RING_TAIL|(CSB_PTR&0xFF)<<24, lidos no instante do evento.
+// Tipos: 1 envio da Apple (a1 from, a2 tail), 2 retido (a1 from, a2 tail), 3 solto (a1 tail), 4 H2G (a1 acao, a2 dado),
+// 5 G2H (a1 acao, a2 dado), 6 espera do fechamento (a1 us). Congela na 1a recuperacao (G15Guc70Trace, + indice).
+// -wex-g15-guc70-notrace desliga.
+static constexpr uint32_t g15TrN=4096;
+static uint32_t g15Tr[g15TrN][8] {}, g15TrF[g15TrN][8] {}; static volatile uint32_t g15TrI {}; static uint32_t g15TrFI {}, g15TrFrozen {};
+static void g15Trace(uint32_t ty,uint32_t id,uint32_t a1,uint32_t a2) {
+ static int on=-1; if(on<0)on=checkKernelArgument("-wex-g15-guc70-notrace")?0:1;
+ if(!on)return;
+ const uint32_t k=__atomic_fetch_add(&g15TrI,1,__ATOMIC_RELAXED)%g15TrN; uint32_t *t=g15Tr[k];
+ t[0]=static_cast<uint32_t>(g15E8Now()/1000ULL); t[1]=(ty<<24)|(id&0xFFFFFF); t[2]=a1; t[3]=a2;
+ if(auto m=g15HangMmio) {
+  auto r=[&](uint32_t o){return *reinterpret_cast<volatile uint32_t *>(m+o);};
+  t[4]=r(0x2234); t[5]=r(0x2238); t[6]=r(0x2034); t[7]=(r(0x2030)&0xFFFFFF)|((r(0x23A0)&0xFF)<<24);
+ } else t[4]=t[5]=t[6]=t[7]=0;
+}
+static void g15TraceFreeze() {
+ if(g15TrFrozen)return; g15TrFrozen=1;
+ g15TrFI=g15TrI; memcpy(g15TrF,g15Tr,sizeof(g15Tr));
+}
 // Etapa 8b: registro por CAT error (G15Guc70Cat = 8 entradas de 20 dw, a mais nova em k%8; dw 0 do bloco extra = total).
 // No G2H (so MMIO): 0 id GuC, 1 RING_FAULT 0xCEC4 (b0 valido, b2:1 tipo 0 PTE/1 PDE/2 PDP/3 PML4, b10:3 fonte, b14:12
 // classe), 2 FAULT_TLB_DATA0 0xCEB8 (VA>>12), 3 DATA1 0xCEBC (b3:0 VA 47:44, b4 GGTT), 4 ACTHD, 5 ACTHD_UDW, 6 BBADDR,
@@ -4552,6 +4573,7 @@ static void g15CapGrab(uint32_t status) {
 }
 static void g15Ct70OnEvent(const uint32_t *msg) {
  const uint32_t a=msg[0]&0xFFFF; auto &e=g15E4Ev; ++e[0];
+ g15Trace(5,msg[1],a,msg[2]);   // v8h38
  if(g15SLOn() && (a==0x1002 || a==0x4600 || a==0x1008 || a==0x1009))   // v8e: resposta do GuC no mapa
   g15SLAdd(a==0x1002?15:a==0x4600?16:a==0x1008?17:18,0xFF,a==0x1009?msg[1]:0,0,a==0x1009?msg[2]:msg[1],0,a==0x1002?msg[2]:a==0x1009?msg[3]:0);
  if(a==0x1002){++e[1];if(msg[2]==1){++e[13];__atomic_sub_fetch(&g15E5PendOn,1,__ATOMIC_RELAXED);}else ++e[14];}
@@ -4944,6 +4966,7 @@ __attribute__((noreturn,noinline)) static void g15E4Panic(const char *what,uint3
 }
 static uint32_t g15E4Send(const uint32_t *a,uint32_t n) {
  if(g15E7Dead)return 0xF0000000U;   // etapa 7: GuC parado; o estado e refeito na recarga
+ g15Trace(4,n>1?a[1]:0,a[0]&0xFFFF,n>2?a[2]:0);   // v8h38
  uint32_t rs[4] {}, us=0;
  const uint32_t r=g15Ct70Send(a,n,rs,us);
  if(us>g15E4St[13])g15E4St[13]=us;
@@ -4956,6 +4979,7 @@ static uint32_t g15E4Send(const uint32_t *a,uint32_t n) {
 // Etapa 5: FAST_REQUEST (como o intel_guc_send_nb): sem esperar resposta; o GuC so responde em erro (panic no leitor).
 static void g15E4Fast(const uint32_t *a,uint32_t n) {
  if(g15E7Dead)return;
+ g15Trace(4,n>1?a[1]:0,a[0]&0xFFFF,n>2?a[2]:0);   // v8h38
  const uint32_t f=g15Ct70Put(a,n,2,1000000);
  if(f==0x10002)return;
  if(f>=0x10000 && !g15E7HangPanic()){g15E7Dead=1;__atomic_or_fetch(&g15E7Want,0x10U,__ATOMIC_RELAXED);g15E7Kick(0,5);return;}
@@ -5302,6 +5326,7 @@ static void g15FinWait(const G15E4Ctx *e) {
   }
   IODelay(5);
  }
+ if(us)g15Trace(6,e->id,us,mesmo?1:0);   // v8h38
  if(us){++g15FinN[1]; if(us>=1000)++g15FinN[2]; if(us>g15FinN[3])g15FinN[3]=us; g15FinN[4]+=us; if(mesmo)++g15FinN[5];}
 }
 static int g15FinInfoSysctl SYSCTL_HANDLER_ARGS {
@@ -5709,6 +5734,7 @@ static uint64_t g15E4Submit(void *,uint32_t uk,const uint32_t *desc,uint32_t cs,
  if(g15V8HSt[5] && g15V8hHeld(e) && (g15E7Dead || (g15E8BanN && g15E8IsBanned(e))))g15V8hReleaseAll();   // v8h
  g15Clf(lrc+0x101C/4); __asm__ volatile("mfence":::"memory"); const uint32_t v8old=lrc[0x101C/4];   // v8: so o trecho novo
  const uint32_t v8from=g15V8hEnd(e);   // v8h: retido -> o trecho novo comeca no tail retido
+ g15Trace(1,e->id,v8from,tail);   // v8h38
  g15SynSwFix(e,v8from,tail);   // v8h11
  g15PselFix(e,v8from,tail);    // v8h26
  g15ArbFix(e,v8from,tail);     // v8h31 (depois do Psel: ele procura o NOOP de alinhamento)
@@ -5720,7 +5746,7 @@ static uint64_t g15E4Submit(void *,uint32_t uk,const uint32_t *desc,uint32_t cs,
  // nem ao GuC ate o slot chegar (g15V8hPump). Fora: tarefa banida e GuC parado seguem o caminho antigo.
  if(g15V8hOn() && !g15E7Dead && !(g15E8BanN && g15E8IsBanned(e))) {
   g15V8hPump();
-  if(g15V8hTry(e,v8from,tail)){IOLockUnlock(g15E4Lock);return 1;}
+  if(g15V8hTry(e,v8from,tail)){g15Trace(2,e->id,v8from,tail);IOLockUnlock(g15E4Lock);return 1;}
  }
  lrc[0x101C/4]=tail; g15Clf(lrc+0x101C/4); __asm__ volatile("mfence":::"memory");
  // Etapa 8: tarefa banida -> o trabalho e descartado aqui (head = tail) e o stamp concluido; nada vai ao GuC
@@ -7308,6 +7334,7 @@ static bool g15V8hTry(G15E4Ctx *e,uint32_t from,uint32_t tail) {
 static void g15V8hGo(G15E4Ctx *e,uint32_t t,uint64_t held) {
  auto lrc=e->cpu; lrc[0x101C/4]=t; g15Clf(lrc+0x101C/4); __asm__ volatile("mfence":::"memory");
  if(g15SLOn())g15SLAdd(21,0xFF,e->cls,t,e->id,e->pid,static_cast<uint32_t>(held/1000000ULL));
+ g15Trace(3,e->id,t,0);   // v8h38
  if(!g15E7Dead && g15E7Alive(e)){g15FinWait(e); g15E4Run(e,t);}   // v8h37c: a soltura tambem espera o fechamento
 }
 static void g15V8hReleaseAll() {   // sob g15E4Lock
@@ -7666,6 +7693,7 @@ template<class R> static void g15HrSnap(R r,const uint32_t *ccid) {
   s[56+2*i]=o.id|(static_cast<uint32_t>(o.cls)<<16)|(static_cast<uint32_t>(o.st)<<24); s[57+2*i]=o.pid; break;
  }
  s[60]=g15E4Ev[4]; s[61]=g15E4Ev[0]; s[62]=g15E7[8];
+ if(g15HrN==1)g15TraceFreeze();   // v8h38
  if(g15HrN==1)g15LcHangSnap(s[56]&0xFFFF);   // v8h32: imagem original do contexto travado (1a trava)
  { // v8h30: extras da pesquisa (STATE_ACK_DEBUG, CS_DEBUG_MODE2, CSB ptr/buf, SQ, MSG_IDLE_CS, GAM_DONE, MI_MODE, RING_MODE)
   uint32_t *x=g15HrX[g15HrN>1?1:0]; bzero(x,32*4);
@@ -8029,6 +8057,8 @@ static void g15E7Fire(thread_call_param_t,thread_call_param_t) {
  g15E8Signal();   // etapa 8: stamps concluidos (desregistro, banimento) avisados a Apple, fora da trava
  if(g15HrN)IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70HangRegs",g15Hr,sizeof(g15Hr));   // v8h9
  if(g15HrN)IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70HangX",g15HrX,sizeof(g15HrX));   // v8h30
+ if(g15TrFrozen){static uint32_t pub {}; if(!pub){pub=1; IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70Trace",g15TrF,sizeof(g15TrF));
+  IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70TraceI",&g15TrFI,sizeof(g15TrFI));}}   // v8h38
  if(g15HrN){IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70HangHwsp",g15HrHw,sizeof(g15HrHw));
   IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70HangHwspH",g15HrHwH,sizeof(g15HrHwH));
   if(g15HrLive[3])IORegistryEntry::getRegistryRoot()->setProperty("G15LrcLive",g15HrLive,sizeof(g15HrLive));}   // v8h36
