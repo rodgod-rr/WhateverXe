@@ -6058,7 +6058,7 @@ static volatile uint32_t *g15Pl1Reg() {
  hb->release();
  if(!(mb&1))return nullptr;
  const uint64_t pa=(mb&~0x7FFFULL)+0x59A0;
- auto md=IOMemoryDescriptor::withAddressRange(pa,8,kIODirectionInOut|kIOMemoryMapperNone,kernel_task);
+ auto md=IOMemoryDescriptor::withPhysicalAddress(pa,8,kIODirectionInOut);   // 04/12: withAddressRange+kernel_task = panic
  if(!md)return nullptr;
  g15Pl1Map=md->createMappingInTask(kernel_task,0,kIOMapAnywhere|kIOMapInhibitCache); md->release();
  if(!g15Pl1Map)return nullptr;
@@ -6067,10 +6067,12 @@ static volatile uint32_t *g15Pl1Reg() {
 }
 static int g15Pl1Sysctl SYSCTL_HANDLER_ARGS {
  (void)arg1;(void)arg2;
- auto p=g15Pl1Reg();
- int v=p?static_cast<int>((p[0]&0x7FFF)/8):-1;
+ // leitura pelo espelho do MCHBAR na GPU (0x1459A0); o MCHBAR fisico so e mapeado para gravar
+ int v=g15HangMmio?static_cast<int>((*reinterpret_cast<volatile uint32_t *>(g15HangMmio+0x1459A0)&0x7FFF)/8):-1;
  const int e=sysctl_handle_int(oidp,&v,0,req);
- if(e || !req->newptr || !p)return e;
+ if(e || !req->newptr)return e;
+ auto p=g15Pl1Reg();
+ if(!p)return ENXIO;
  if(p[1]&0x80000000U)return EPERM;                                     // travado
  if(v==0){p[0]=g15Pl1Orig;return 0;}
  if(v<10 || v>200)return EINVAL;
