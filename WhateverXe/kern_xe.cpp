@@ -5261,28 +5261,30 @@ static void g15SbaFix(const G15E4Ctx *e,uint32_t from,uint32_t to) {
 // do proximo contexto chegou na janela em que o HW fecha o anterior (save feito, "Active to Idle" ainda nao escrito no CSB).
 // Quantum de 100 ms nao mudou nada (863 s). Aqui, antes de o tail de um envio do RCS ir ao GuC: se o motor tem um OUTRO
 // contexto ativo com o anel vazio (fechando), espera ate 500 us ele sair. -wex-g15-guc70-nofinwait desliga.
+// v8h37b: vale tambem para o PROPRIO contexto (2o envio na janela = lite restore com o FORCE_RESTORE; CSB "55 -> 55
+// preempted" na trava da v8h37). g15FinN[5] = esperas em que o ativo era o proprio.
 // g15FinN: 0 envios checados, 1 esperaram, 2 estouraram 500 us, 3 maior espera (us), 4 soma (us).
-static int g15FinOn=-1; static uint32_t g15FinN[5] {};
+static int g15FinOn=-1; static uint32_t g15FinN[6] {};
 static void g15FinWait(const G15E4Ctx *e) {
  if(g15FinOn<0)g15FinOn=checkKernelArgument("-wex-g15-guc70-nofinwait")?0:1;
  if(!g15FinOn || e->cls!=0)return;
  auto m=g15HangMmio; if(!m)return;
  auto r=[&](uint32_t o){return *reinterpret_cast<volatile uint32_t *>(m+o);};
- ++g15FinN[0]; uint32_t us=0;
+ ++g15FinN[0]; uint32_t us=0; bool mesmo=false;
  for(;us<500;us+=5) {
   const uint32_t st=r(0x2234), hi=r(0x2238);
   if(!(st&0x80))break;                                          // nenhum contexto ativo (ou RC6: le 0)
-  if(((hi>>5)&0xFFFF)==e->id)break;                             // e o proprio contexto (lite restore)
+  if(((hi>>5)&0xFFFF)==e->id)mesmo=true;                        // v8h37b: o proprio fechando = lite restore na janela
   if((r(0x2034)&0x1FFFFC)!=(r(0x2030)&0x1FFFF8))break;          // ativo com trabalho no anel: preempcao normal
   IODelay(5);
  }
- if(us){++g15FinN[1]; if(us>=500)++g15FinN[2]; if(us>g15FinN[3])g15FinN[3]=us; g15FinN[4]+=us;}
+ if(us){++g15FinN[1]; if(us>=500)++g15FinN[2]; if(us>g15FinN[3])g15FinN[3]=us; g15FinN[4]+=us; if(mesmo)++g15FinN[5];}
 }
 static int g15FinInfoSysctl SYSCTL_HANDLER_ARGS {
  (void)arg1;(void)arg2;
  char t[128];
- snprintf(t,sizeof(t),"on %d | checados %u | esperaram %u | estouraram %u | max_us %u | soma_us %u",g15FinOn,g15FinN[0],
-  g15FinN[1],g15FinN[2],g15FinN[3],g15FinN[4]);
+ snprintf(t,sizeof(t),"on %d | checados %u | esperaram %u | estouraram %u | max_us %u | soma_us %u | mesmo_ctx %u",g15FinOn,
+  g15FinN[0],g15FinN[1],g15FinN[2],g15FinN[3],g15FinN[4],g15FinN[5]);
  return sysctl_handle_string(oidp,t,0,req);
 }
 SYSCTL_PROC(_debug,OID_AUTO,g15g70fin_info,CTLTYPE_STRING|CTLFLAG_RD|CTLFLAG_LOCKED,nullptr,0,g15FinInfoSysctl,"A","");
