@@ -4023,7 +4023,21 @@ typedef void (*G15RegWr)(void *,unsigned long,uint32_t);
 static uint32_t g15PcCtl=0,g15PcStride=0,g15PcHave=0,g15PcStat[8]={};
 static volatile uint32_t g15PcHeld=0;          // 1 = o par linear esta no hardware no lugar do par do doador
 static void g15PcPublish(){IORegistryEntry::getRegistryRoot()->setProperty("G15PlaneFix",g15PcStat,sizeof(g15PcStat));}
+// G15 (05/12, gmux RTX -> UHD a quente): depois do hotplug do eDP a Apple arma o plano 1 do pipe A em tiling X (CTL
+// 0x84000400, STRIDE 0x0f = 15 x 512 B), mas a superficie do WindowServer para o FB0 e LINEAR (imagem em colunas de
+// 128 px x 8 linhas). Com debug.g15edp_hotplug=128 (teste) as escritas passam a linear: tiling 0 e stride x8 (unidade
+// 512 B -> 64 B). =256 desliga. Contadores em G15MuxLinear {ligado, CTL trocados, STRIDE trocados}.
+static volatile uint32_t g15MuxLin=0;static uint32_t g15MuxLinStat[3]={};
+static uint32_t g15MuxLinFilter(unsigned long reg,uint32_t value) {
+ if(!g15MuxLin)return value;
+ if(reg==0x70180 && (value&0x1C00U)==0x400U){value&=~0x1C00U;g15MuxLinStat[1]++;}
+ else if(reg==0x70188 && value && value<=0x40){value*=8;g15MuxLinStat[2]++;}
+ else return value;
+ if(g15MuxLinStat[1]+g15MuxLinStat[2]<=64){g15MuxLinStat[0]=g15MuxLin;IORegistryEntry::getRegistryRoot()->setProperty("G15MuxLinear",g15MuxLinStat,sizeof(g15MuxLinStat));}
+ return value;
+}
 static uint32_t g15PcFilter(void *access,unsigned long reg,uint32_t value,G15RegWr wr) {
+ value=g15MuxLinFilter(reg,value);
  if(!g15PcActive || (reg!=0x70180 && reg!=0x70188 && reg!=0x7019C))return value;
  if(!g15PcAccess)g15PcAccess=access;
  const uint32_t lin=static_cast<uint32_t>(PE_state.video.v_rowBytes/64);
@@ -4747,6 +4761,11 @@ static int g15MuxHotplugSysctl SYSCTL_HANDLER_ARGS {
  int v=g15HotplugCount;
  const int e=sysctl_handle_int(oidp,&v,0,req);
  if(e || !req->newptr)return e;
+ if(v==128 || v==256){
+  g15MuxLin=v==128;g15MuxLinStat[0]=g15MuxLin;
+  IORegistryEntry::getRegistryRoot()->setProperty("G15MuxLinear",g15MuxLinStat,sizeof(g15MuxLinStat));
+  return 0;
+ }
  if(v<1 || v>64)return EINVAL;
  g15HotplugMode=v;
  if(!g15HotplugFn || !g15PortByDDIFn || !g15ControllerPtr){g15HotplugCount=-1;return ENOENT;}
