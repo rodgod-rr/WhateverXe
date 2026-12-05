@@ -4691,13 +4691,14 @@ SYSCTL_PROC(_debug,OID_AUTO,g15edp_recover,CTLTYPE_INT|CTLFLAG_RW|CTLFLAG_ANYBOD
 //   invokeHotplugHandler(0, 1) da Apple (o mesmo do HPD do DDI A) e devolve o bit. Outros bits do valor: ver abaixo
 //   (porta como DP, estado da porta). Teste de 05/12: 3 = passa do "closable" e do tipo e le sinkCount 1. Leitura: 0 = nunca; 2000 + pedidos;
 //   -1 sem simbolos, -2 sem porta/conector, -3 sem controlador. Registro "G15MuxHotplug".
-static mach_vm_address_t g15HotplugFn=0,g15PortByDDIFn=0,g15ControllerPtr=0;
+static mach_vm_address_t g15HotplugFn=0,g15PortByDDIFn=0,g15ControllerPtr=0,g15InjectHPDFn=0;
 static int g15HotplugCount=0;
 static int g15HotplugMode=1;
 static OSObject *g15HotplugPort=nullptr;
 // Bits do valor: 1 tira o "closable" (sempre); 2 porta (+0x8) = 1 (DP) durante a chamada; 4 deixa o DP depois;
 // 8 estado da porta (+0x554) = 0 antes (o tratador so "conecta" com estado < 2; com >= 2 sai em "HPD is high");
-// 16 estado = 1 antes.
+// 16 estado = 1 antes; 32 depois chama AppleIntelFramebufferController::InjectHPD(FB0) (o que o AGDC faz para uma tela
+// externa: sendHPDMessage + interrupcao de conexao do FB, e o IOFramebuffer pergunta de novo, connectionChanged).
 static IOReturn g15MuxHotplugAction(OSObject *ctl,void *a0,void *,void *,void *) {
  auto cfg=static_cast<uint32_t *>(a0);
  auto pb=reinterpret_cast<uint8_t *>(g15HotplugPort);
@@ -4709,11 +4710,16 @@ static IOReturn g15MuxHotplugAction(OSObject *ctl,void *a0,void *,void *,void *)
  if(m&8)*st=0; else if(m&16)*st=1;
  reinterpret_cast<void (*)(void *,uint32_t,uint32_t)>(g15HotplugFn)(ctl,0,1);
  const uint32_t after=cfg[5],st1=*st;const uint8_t sink1=pb[0xF8];
+ int inj=-1;
+ if((m&32) && g15InjectHPDFn){
+  auto fb=g15MuxEdpFb();
+  if(fb){reinterpret_cast<void (*)(void *,void *)>(g15InjectHPDFn)(ctl,fb);fb->release();inj=1;} else inj=0;
+ }
  cfg[5]=before;
  if(!(m&4))cfg[2]=portType;
  char line[200];
- snprintf(line,sizeof(line),"pedido %d modo 0x%x: porta %u->%u flags 0x%x (durante 0x%x) estado 0x554 %u->%u sink %u->%u",
-  g15HotplugCount-2000,m,portType,cfg[2],before,after,st0,st1,sink0,sink1);
+ snprintf(line,sizeof(line),"pedido %d modo 0x%x: porta %u->%u flags 0x%x (durante 0x%x) estado 0x554 %u->%u sink %u->%u inject %d",
+  g15HotplugCount-2000,m,portType,cfg[2],before,after,st0,st1,sink0,sink1,inj);
  IORegistryEntry::getRegistryRoot()->setProperty("G15MuxHotplug",line);
  SYSLOG("igfx","G15MUX hotplug eDP: %s",line);
  return kIOReturnSuccess;
@@ -4723,7 +4729,7 @@ static int g15MuxHotplugSysctl SYSCTL_HANDLER_ARGS {
  int v=g15HotplugCount;
  const int e=sysctl_handle_int(oidp,&v,0,req);
  if(e || !req->newptr)return e;
- if(v<1 || v>31)return EINVAL;
+ if(v<1 || v>63)return EINVAL;
  g15HotplugMode=v;
  if(!g15HotplugFn || !g15PortByDDIFn || !g15ControllerPtr){g15HotplugCount=-1;return ENOENT;}
  auto port=reinterpret_cast<OSObject *(*)(uint32_t)>(g15PortByDDIFn)(0);
@@ -4750,6 +4756,8 @@ __attribute__((noinline)) static void g15MuxBoot(KernelPatcher &patcher,size_t i
  g15PortByDDIFn=patcher.solveSymbol(index,"__ZN14AppleIntelPort12getPortByDDIEj",address,size);
  patcher.clearError();
  g15ControllerPtr=patcher.solveSymbol(index,"_gController",address,size);
+ patcher.clearError();
+ g15InjectHPDFn=patcher.solveSymbol(index,"__ZN31AppleIntelFramebufferController9InjectHPDEP21AppleIntelFramebuffer",address,size);
  patcher.clearError();
  sysctl_register_oid(&sysctl__debug_g15edp_hotplug);
  IORegistryEntry::getRegistryRoot()->setProperty("G15MuxHotplugReady",g15HotplugFn && g15PortByDDIFn && g15ControllerPtr);
