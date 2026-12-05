@@ -4027,13 +4027,19 @@ static void g15PcPublish(){IORegistryEntry::getRegistryRoot()->setProperty("G15P
 // 0x84000400, STRIDE 0x0f = 15 x 512 B), mas a superficie do WindowServer para o FB0 e LINEAR (imagem em colunas de
 // 128 px x 8 linhas). Com debug.g15edp_hotplug=128 (teste) as escritas passam a linear: tiling 0 e stride x8 (unidade
 // 512 B -> 64 B). =256 desliga. Contadores em G15MuxLinear {ligado, CTL trocados, STRIDE trocados}.
+// Variantes (05/12, sem foto: o usuario diz qual ficou certa): =128+k troca o par que a Apple escreve (tiling X,
+// STRIDE 0x0f) por: k=1 linear/0x78, 2 linear/0x80, 3 X/0x0f (igual a Apple), 4 X/0x10, 5 Y/60, 6 Y/64, 7 Yf/60.
+// Unidade do STRIDE: linear 64 B, X 512 B, Y/Yf 128 B. Depois de mudar, debug.g15edp_recover=1 reescreve o plano.
 static volatile uint32_t g15MuxLin=0;static uint32_t g15MuxLinStat[3]={};
 static uint32_t g15MuxLinFilter(unsigned long reg,uint32_t value) {
- if(!g15MuxLin)return value;
- if(reg==0x70180 && (value&0x1C00U)==0x400U){value&=~0x1C00U;g15MuxLinStat[1]++;}
- else if(reg==0x70188 && value && value<=0x40){value*=8;g15MuxLinStat[2]++;}
+ static const uint16_t tile[8]={0,0,0,1,1,4,4,5},stride[8]={0,0x78,0x80,0x0f,0x10,60,64,60};
+ const uint32_t k=g15MuxLin;
+ if(!k || k>7)return value;
+ if(reg==0x70180 && (value&0x1C00U)==0x400U){value=(value&~0x1C00U)|(static_cast<uint32_t>(tile[k])<<10);g15MuxLinStat[1]++;}
+ else if(reg==0x70188 && value==0x0f){value=stride[k];g15MuxLinStat[2]++;}
  else return value;
- if(g15MuxLinStat[1]+g15MuxLinStat[2]<=64){g15MuxLinStat[0]=g15MuxLin;IORegistryEntry::getRegistryRoot()->setProperty("G15MuxLinear",g15MuxLinStat,sizeof(g15MuxLinStat));}
+ g15MuxLinStat[0]=k;
+ if(g15MuxLinStat[1]+g15MuxLinStat[2]<=200)IORegistryEntry::getRegistryRoot()->setProperty("G15MuxLinear",g15MuxLinStat,sizeof(g15MuxLinStat));
  return value;
 }
 static uint32_t g15PcFilter(void *access,unsigned long reg,uint32_t value,G15RegWr wr) {
@@ -4761,8 +4767,8 @@ static int g15MuxHotplugSysctl SYSCTL_HANDLER_ARGS {
  int v=g15HotplugCount;
  const int e=sysctl_handle_int(oidp,&v,0,req);
  if(e || !req->newptr)return e;
- if(v==128 || v==256){
-  g15MuxLin=v==128;g15MuxLinStat[0]=g15MuxLin;
+ if((v>=128 && v<=135) || v==256){
+  g15MuxLin=v==256?0:static_cast<uint32_t>(v==128?1:v-128);g15MuxLinStat[0]=g15MuxLin;
   IORegistryEntry::getRegistryRoot()->setProperty("G15MuxLinear",g15MuxLinStat,sizeof(g15MuxLinStat));
   return 0;
  }
