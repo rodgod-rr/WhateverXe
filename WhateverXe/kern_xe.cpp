@@ -4688,24 +4688,32 @@ SYSCTL_PROC(_debug,OID_AUTO,g15edp_recover,CTLTYPE_INT|CTLFLAG_RW|CTLFLAG_ANYBOD
 // HPD do eDP, mas AppleIntelFramebufferController::invokeHotplugHandler recusa: "Hotplug received on closable display -
 // bailing out" (bit 0x10 da palavra 5 do conector, port+0x548). Teste manual, nada automatico:
 //   sysctl debug.g15edp_hotplug=1   (sem sudo) no workloop do controlador: tira o bit 0x10 do conector do DDI A, chama o
-//   invokeHotplugHandler(0, 1) da Apple (o mesmo do HPD do DDI A) e devolve o bit. =2: idem e o tipo de porta (+0x8) vira 1
-//   (DP) durante a chamada (o eDP e 0, "Unsupported port type 0"); =3: idem 2 e o tipo fica 1 depois. Leitura: 0 = nunca; 2000 + pedidos;
+//   invokeHotplugHandler(0, 1) da Apple (o mesmo do HPD do DDI A) e devolve o bit. Outros bits do valor: ver abaixo
+//   (porta como DP, estado da porta). Teste de 05/12: 3 = passa do "closable" e do tipo e le sinkCount 1. Leitura: 0 = nunca; 2000 + pedidos;
 //   -1 sem simbolos, -2 sem porta/conector, -3 sem controlador. Registro "G15MuxHotplug".
 static mach_vm_address_t g15HotplugFn=0,g15PortByDDIFn=0,g15ControllerPtr=0;
 static int g15HotplugCount=0;
 static int g15HotplugMode=1;
+static OSObject *g15HotplugPort=nullptr;
+// Bits do valor: 1 tira o "closable" (sempre); 2 porta (+0x8) = 1 (DP) durante a chamada; 4 deixa o DP depois;
+// 8 estado da porta (+0x554) = 0 antes (o tratador so "conecta" com estado < 2; com >= 2 sai em "HPD is high");
+// 16 estado = 1 antes.
 static IOReturn g15MuxHotplugAction(OSObject *ctl,void *a0,void *,void *,void *) {
  auto cfg=static_cast<uint32_t *>(a0);
- const uint32_t before=cfg[5],portType=cfg[2];
+ auto pb=reinterpret_cast<uint8_t *>(g15HotplugPort);
+ auto st=reinterpret_cast<uint32_t *>(pb+0x554);
+ const int m=g15HotplugMode;
+ const uint32_t before=cfg[5],portType=cfg[2],st0=*st;const uint8_t sink0=pb[0xF8];
  cfg[5]=before&~0x10U;
- if(g15HotplugMode>=2)cfg[2]=1;                 // 2/3: o tratador da Apple so conhece DP (1) e HDMI (2); o eDP e 0
+ if(m&2)cfg[2]=1;                               // o tratador da Apple so conhece DP (1) e HDMI (2); o eDP e 0
+ if(m&8)*st=0; else if(m&16)*st=1;
  reinterpret_cast<void (*)(void *,uint32_t,uint32_t)>(g15HotplugFn)(ctl,0,1);
- const uint32_t after=cfg[5];
+ const uint32_t after=cfg[5],st1=*st;const uint8_t sink1=pb[0xF8];
  cfg[5]=before;
- if(g15HotplugMode!=3)cfg[2]=portType;          // 3: deixa como DP (o resto da conexao pode ler o tipo depois)
- char line[160];
- snprintf(line,sizeof(line),"pedido %d modo %d: conector idx %u tipo 0x%x porta %u->%u flags 0x%x (durante 0x%x)",
-  g15HotplugCount-2000,g15HotplugMode,cfg[0],cfg[4],portType,cfg[2],before,after);
+ if(!(m&4))cfg[2]=portType;
+ char line[200];
+ snprintf(line,sizeof(line),"pedido %d modo 0x%x: porta %u->%u flags 0x%x (durante 0x%x) estado 0x554 %u->%u sink %u->%u",
+  g15HotplugCount-2000,m,portType,cfg[2],before,after,st0,st1,sink0,sink1);
  IORegistryEntry::getRegistryRoot()->setProperty("G15MuxHotplug",line);
  SYSLOG("igfx","G15MUX hotplug eDP: %s",line);
  return kIOReturnSuccess;
@@ -4715,7 +4723,7 @@ static int g15MuxHotplugSysctl SYSCTL_HANDLER_ARGS {
  int v=g15HotplugCount;
  const int e=sysctl_handle_int(oidp,&v,0,req);
  if(e || !req->newptr)return e;
- if(v<1 || v>3)return EINVAL;
+ if(v<1 || v>31)return EINVAL;
  g15HotplugMode=v;
  if(!g15HotplugFn || !g15PortByDDIFn || !g15ControllerPtr){g15HotplugCount=-1;return ENOENT;}
  auto port=reinterpret_cast<OSObject *(*)(uint32_t)>(g15PortByDDIFn)(0);
@@ -4724,6 +4732,7 @@ static int g15MuxHotplugSysctl SYSCTL_HANDLER_ARGS {
  if(!cfg){g15HotplugCount=-2;return ENOENT;}
  auto ctl=OSDynamicCast(IOService,*reinterpret_cast<OSObject **>(g15ControllerPtr));
  if(!ctl){g15HotplugCount=-3;return ENOENT;}
+ g15HotplugPort=port;
  g15HotplugCount=(g15HotplugCount>=2000?g15HotplugCount:2000)+1;
  auto wl=ctl->getWorkLoop();
  if(wl)wl->runAction(g15MuxHotplugAction,ctl,cfg);
