@@ -4688,6 +4688,35 @@ static IOService *g15MuxEdpFb() {
  OSSafeReleaseNULL(it);
  return fb;
 }
+// G15 (05/12): na volta RTX -> UHD o painel fica ~3 s preto depois do recover: "FB0: Flip called without enabling VBL"
+// e o plano so recebe quadro novo ~3 s depois. O IOFramebuffer desliga a interrupcao de VBL do FB0 quando a tela sai
+// (setInterruptState 0) e so a religa quando o WindowServer volta a pedir. Aqui: a referencia da VBL do FB0
+// (registerForInterruptType 'vbl ') fica guardada, cada setInterruptState dela vai para o registro G15MuxVbl (ms desde
+// o boot e estado), e debug.g15edp_recover=2 faz o recover E religa a VBL na hora (setInterruptState(ref, 1)).
+static mach_vm_address_t g15OrgRegIntType=0,g15OrgSetIntState=0;
+static void *g15VblRef=nullptr;static void *g15VblFb=nullptr;
+static char g15VblLog[400];static uint32_t g15VblLogN=0;
+static void g15VblNote(const char *what,uint32_t st) {
+ uint64_t ns;absolutetime_to_nanoseconds(mach_absolute_time(),&ns);
+ char e[40];snprintf(e,sizeof(e),"%s%u@%llu ",what,st,ns/1000000ULL);
+ size_t l=strlen(g15VblLog),el=strlen(e);
+ if(l+el>=sizeof(g15VblLog)){memmove(g15VblLog,g15VblLog+200,l-200+1);l=strlen(g15VblLog);}
+ memcpy(g15VblLog+l,e,el+1);g15VblLogN++;
+ IORegistryEntry::getRegistryRoot()->setProperty("G15MuxVbl",g15VblLog);
+}
+static IOReturn g15RegIntTypeHook(void *fb,uint32_t type,void *proc,void *target,void *ref,void **out) {
+ const IOReturn r=reinterpret_cast<IOReturn (*)(void *,uint32_t,void *,void *,void *,void **)>(g15OrgRegIntType)(fb,type,proc,target,ref,out);
+ if(r==kIOReturnSuccess && type==0x76626c20U && out && *out){   // 'vbl '
+  auto sv=static_cast<IOService *>(fb);const char *l=sv->getLocation();
+  if(l && !strcmp(l,"0")){g15VblRef=*out;g15VblFb=fb;g15VblNote("reg",0);}
+ }
+ return r;
+}
+static IOReturn g15SetIntStateHook(void *fb,void *ref,uint32_t st) {
+ const IOReturn r=reinterpret_cast<IOReturn (*)(void *,void *,uint32_t)>(g15OrgSetIntState)(fb,ref,st);
+ if(ref && ref==g15VblRef)g15VblNote("vbl",st);
+ return r;
+}
 static int g15MuxSysctl SYSCTL_HANDLER_ARGS {
  (void)arg1;(void)arg2;
  int v=g15MuxCount;
@@ -4698,6 +4727,9 @@ static int g15MuxSysctl SYSCTL_HANDLER_ARGS {
  if(!fb){g15MuxCount=-2;return ENOENT;}
  auto wl=fb->getWorkLoop();
  const IOReturn r=wl?wl->runAction(g15MuxRecoverAction,fb):g15MuxRecoverAction(fb,nullptr,nullptr,nullptr,nullptr);
+ if(v==2 && g15VblRef && g15VblFb==fb && g15OrgSetIntState){
+  reinterpret_cast<IOReturn (*)(void *,void *,uint32_t)>(g15OrgSetIntState)(fb,g15VblRef,1);g15VblNote("forca",1);
+ }
  fb->release();
  g15MuxCount=(g15MuxCount>=1000?g15MuxCount:1000)+1;
  SYSLOG("igfx","G15MUX recoverDPLink no FB0 (workloop %d) r=0x%x pedidos=%d",wl?1:0,r,g15MuxCount-1000);
@@ -4845,6 +4877,13 @@ __attribute__((noinline)) static void g15MuxBoot(KernelPatcher &patcher,size_t i
   KernelPatcher::RouteRequest r("__ZN15AppleIntelPlane14configurePlaneEP19FlipTransactionArgs",g15ConfigurePlaneHook,g15OrgConfigurePlane);
   const bool ok=patcher.routeMultiple(index,&r,1,address,size);patcher.clearError();
   IORegistryEntry::getRegistryRoot()->setProperty("G15MuxPlaneYHook",ok);
+ }
+ {
+  KernelPatcher::RouteRequest r[]{
+   {"__ZN21AppleIntelFramebuffer24registerForInterruptTypeEjPFvP8OSObjectPvES1_S2_PS2_",g15RegIntTypeHook,g15OrgRegIntType},
+   {"__ZN21AppleIntelFramebuffer17setInterruptStateEPvj",g15SetIntStateHook,g15OrgSetIntState}};
+  const bool ok=patcher.routeMultiple(index,r,2,address,size);patcher.clearError();
+  IORegistryEntry::getRegistryRoot()->setProperty("G15MuxVblHook",ok);
  }
  sysctl_register_oid(&sysctl__debug_g15edp_hotplug);
  IORegistryEntry::getRegistryRoot()->setProperty("G15MuxHotplugReady",g15HotplugFn && g15PortByDDIFn && g15ControllerPtr);
