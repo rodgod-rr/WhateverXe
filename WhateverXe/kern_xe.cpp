@@ -17013,6 +17013,18 @@ bool XE::wrapTGLAcceleratorStart(IOService *that, IOService *provider) {
 	bool result = FunctionCast(wrapTGLAcceleratorStart, callbackXE->orgTGLAcceleratorStart)(that, provider);
 	if (result) IORegistryEntry::getRegistryRoot()->setProperty("TGLIOSurfaceCCSAtStart",
 		*reinterpret_cast<uint8_t *>(reinterpret_cast<uint8_t *>(that)+0x1474),32);
+	// G15 mux (05/12): com o painel na RTX no boot a EFI nao acende a UHD, o FB nunca manda o EFITilingMode e o
+	// acelerador fica no padrao Y (+0x1470 = 3); as superficies do WindowServer saem com altura de X e a ultima fileira
+	// de blocos Y le a superficie vizinha (faixa no canto). Manda X como num boot normal (valor 1 -> +0x1470 = 2).
+	if (result && g15Arg("-g15muxrtx")) {
+		auto t=reinterpret_cast<volatile uint32_t *>(reinterpret_cast<uint8_t *>(that)+0x1470);
+		uint32_t antes=*t, v=1;
+		if (auto sym=OSSymbol::withCString("EFITilingMode")) {
+			that->callPlatformFunction(sym,true,&v,nullptr,nullptr,nullptr); sym->release();
+		}
+		IORegistryEntry::getRegistryRoot()->setProperty("G15MuxTiling",(uint64_t)antes<<8|*t,32);
+		SYSLOG("igfx","G15 mux: tiling do acelerador %u -> %u",antes,*t);
+	}
 	if (tglHost.owner==that) {
   tglHostPublish();
   if (result) {
