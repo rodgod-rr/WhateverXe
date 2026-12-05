@@ -4691,7 +4691,7 @@ SYSCTL_PROC(_debug,OID_AUTO,g15edp_recover,CTLTYPE_INT|CTLFLAG_RW|CTLFLAG_ANYBOD
 //   invokeHotplugHandler(0, 1) da Apple (o mesmo do HPD do DDI A) e devolve o bit. Outros bits do valor: ver abaixo
 //   (porta como DP, estado da porta). Teste de 05/12: 3 = passa do "closable" e do tipo e le sinkCount 1. Leitura: 0 = nunca; 2000 + pedidos;
 //   -1 sem simbolos, -2 sem porta/conector, -3 sem controlador. Registro "G15MuxHotplug".
-static mach_vm_address_t g15HotplugFn=0,g15PortByDDIFn=0,g15ControllerPtr=0,g15InjectHPDFn=0;
+static mach_vm_address_t g15HotplugFn=0,g15PortByDDIFn=0,g15ControllerPtr=0,g15InjectHPDFn=0,g15ReadRegFn=0;
 static int g15HotplugCount=0;
 static int g15HotplugMode=1;
 static OSObject *g15HotplugPort=nullptr;
@@ -4699,7 +4699,25 @@ static OSObject *g15HotplugPort=nullptr;
 // 8 estado da porta (+0x554) = 0 antes (o tratador so "conecta" com estado < 2; com >= 2 sai em "HPD is high");
 // 16 estado = 1 antes; 32 depois chama AppleIntelFramebufferController::InjectHPD(FB0) (o que o AGDC faz para uma tela
 // externa: sendHPDMessage + interrupcao de conexao do FB, e o IOFramebuffer pergunta de novo, connectionChanged).
+// 64: so le os registradores do plano 1 e do pipe A/B/C (sem hotplug) para o registro "G15MuxRegs":
+// por pipe CTL STRIDE SURF SIZE OFFSET AUX_DIST PIPESRC TRANSCONF (05/12: imagem com tiling errado depois da troca).
+static void g15MuxRegDump(OSObject *ctl) {
+ if(!g15ReadRegFn)return;
+ auto acc=*reinterpret_cast<void **>(reinterpret_cast<uint8_t *>(ctl)+0xC40);
+ if(!acc)return;
+ auto rd=reinterpret_cast<uint32_t (*)(void *,unsigned long)>(g15ReadRegFn);
+ static const uint32_t off[]={0x70180,0x70188,0x7019C,0x70190,0x701A4,0x701C0,0x6001C,0x70008};
+ char line[400];int n=0;
+ for(uint32_t p=0;p<3;p++){
+  n+=snprintf(line+n,sizeof(line)-n,"%c:",'A'+p);
+  for(auto o:off)n+=snprintf(line+n,sizeof(line)-n," %08x",rd(acc,o+0x1000*p));
+  n+=snprintf(line+n,sizeof(line)-n," | ");
+  if(n>=(int)sizeof(line))break;
+ }
+ IORegistryEntry::getRegistryRoot()->setProperty("G15MuxRegs",line);
+}
 static IOReturn g15MuxHotplugAction(OSObject *ctl,void *a0,void *,void *,void *) {
+ if(g15HotplugMode==64){g15MuxRegDump(ctl);return kIOReturnSuccess;}
  auto cfg=static_cast<uint32_t *>(a0);
  auto pb=reinterpret_cast<uint8_t *>(g15HotplugPort);
  auto st=reinterpret_cast<uint32_t *>(pb+0x554);
@@ -4729,7 +4747,7 @@ static int g15MuxHotplugSysctl SYSCTL_HANDLER_ARGS {
  int v=g15HotplugCount;
  const int e=sysctl_handle_int(oidp,&v,0,req);
  if(e || !req->newptr)return e;
- if(v<1 || v>63)return EINVAL;
+ if(v<1 || v>64)return EINVAL;
  g15HotplugMode=v;
  if(!g15HotplugFn || !g15PortByDDIFn || !g15ControllerPtr){g15HotplugCount=-1;return ENOENT;}
  auto port=reinterpret_cast<OSObject *(*)(uint32_t)>(g15PortByDDIFn)(0);
@@ -4758,6 +4776,8 @@ __attribute__((noinline)) static void g15MuxBoot(KernelPatcher &patcher,size_t i
  g15ControllerPtr=patcher.solveSymbol(index,"_gController",address,size);
  patcher.clearError();
  g15InjectHPDFn=patcher.solveSymbol(index,"__ZN31AppleIntelFramebufferController9InjectHPDEP21AppleIntelFramebuffer",address,size);
+ patcher.clearError();
+ g15ReadRegFn=patcher.solveSymbol(index,"__ZN31AppleIntelRegisterAccessManager14ReadRegister32Em",address,size);
  patcher.clearError();
  sysctl_register_oid(&sysctl__debug_g15edp_hotplug);
  IORegistryEntry::getRegistryRoot()->setProperty("G15MuxHotplugReady",g15HotplugFn && g15PortByDDIFn && g15ControllerPtr);
