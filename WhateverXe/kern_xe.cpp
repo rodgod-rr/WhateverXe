@@ -4704,6 +4704,18 @@ static int g15MuxSysctl SYSCTL_HANDLER_ARGS {
  return 0;
 }
 SYSCTL_PROC(_debug,OID_AUTO,g15edp_recover,CTLTYPE_INT|CTLFLAG_RW|CTLFLAG_ANYBODY|CTLFLAG_LOCKED,nullptr,0,g15MuxSysctl,"I","");
+// G15 (05/12): com o modo Y armado (debug.g15edp_hotplug=133, depois da troca RTX -> UHD) o flip chega marcado X
+// (FlipTransactionArgs+0x3c = 0) para uma superficie Y; aqui ele vira Y (1) antes da Apple montar o plano, que entao
+// calcula tiling, stride (unidade 128 B) e marcas d'agua de Y. Contador em G15MuxPlaneY.
+static mach_vm_address_t g15OrgConfigurePlane=0;static uint32_t g15PlaneYCount=0;
+static volatile uint32_t g15MuxLinMode=0;
+static uint32_t g15ConfigurePlaneHook(void *plane,void *args) {
+ if(g15MuxLinMode==5 && args){
+  auto t=reinterpret_cast<uint32_t *>(static_cast<uint8_t *>(args)+0x3c);
+  if(*t==0){*t=1;if(++g15PlaneYCount<=64)IORegistryEntry::getRegistryRoot()->setProperty("G15MuxPlaneY",g15PlaneYCount,32);}
+ }
+ return reinterpret_cast<uint32_t (*)(void *,void *)>(g15OrgConfigurePlane)(plane,args);
+}
 // G15 (05/12): troca a quente RTX -> UHD. Com o painel na RTX desde o boot (-g15muxrtx), a volta do mux para a UHD gera o
 // HPD do eDP, mas AppleIntelFramebufferController::invokeHotplugHandler recusa: "Hotplug received on closable display -
 // bailing out" (bit 0x10 da palavra 5 do conector, port+0x548). Teste manual, nada automatico:
@@ -4785,8 +4797,14 @@ static int g15MuxHotplugSysctl SYSCTL_HANDLER_ARGS {
  int v=g15HotplugCount;
  const int e=sysctl_handle_int(oidp,&v,0,req);
  if(e || !req->newptr)return e;
+ if(v==136){                                   // so o gancho do configurePlane (Y pela Apple), sem o filtro de registradores
+  g15MuxLin=0;g15MuxLinMode=5;
+  IORegistryEntry::getRegistryRoot()->setProperty("G15MuxPlaneY",g15PlaneYCount,32);
+  return 0;
+ }
  if((v>=128 && v<=135) || v==256){
   g15MuxLin=v==256?0:static_cast<uint32_t>(v==128?1:v-128);g15MuxLinStat[0]=g15MuxLin;
+  g15MuxLinMode=g15MuxLin;
   IORegistryEntry::getRegistryRoot()->setProperty("G15MuxLinear",g15MuxLinStat,sizeof(g15MuxLinStat));
   if(v<=128 || v==256)return 0;
  } else if(v<1 || v>64)return EINVAL;
@@ -4823,6 +4841,11 @@ __attribute__((noinline)) static void g15MuxBoot(KernelPatcher &patcher,size_t i
  patcher.clearError();
  g15WriteRegFn=patcher.solveSymbol(index,"__ZN31AppleIntelRegisterAccessManager15WriteRegister32Emj",address,size);
  patcher.clearError();
+ {
+  KernelPatcher::RouteRequest r("__ZN15AppleIntelPlane14configurePlaneEP19FlipTransactionArgs",g15ConfigurePlaneHook,g15OrgConfigurePlane);
+  const bool ok=patcher.routeMultiple(index,&r,1,address,size);patcher.clearError();
+  IORegistryEntry::getRegistryRoot()->setProperty("G15MuxPlaneYHook",ok);
+ }
  sysctl_register_oid(&sysctl__debug_g15edp_hotplug);
  IORegistryEntry::getRegistryRoot()->setProperty("G15MuxHotplugReady",g15HotplugFn && g15PortByDDIFn && g15ControllerPtr);
 }
