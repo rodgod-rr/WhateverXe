@@ -4684,11 +4684,59 @@ static int g15MuxSysctl SYSCTL_HANDLER_ARGS {
  return 0;
 }
 SYSCTL_PROC(_debug,OID_AUTO,g15edp_recover,CTLTYPE_INT|CTLFLAG_RW|CTLFLAG_ANYBODY|CTLFLAG_LOCKED,nullptr,0,g15MuxSysctl,"I","");
+// G15 (05/12): troca a quente RTX -> UHD. Com o painel na RTX desde o boot (-g15muxrtx), a volta do mux para a UHD gera o
+// HPD do eDP, mas AppleIntelFramebufferController::invokeHotplugHandler recusa: "Hotplug received on closable display -
+// bailing out" (bit 0x10 da palavra 5 do conector, port+0x548). Teste manual, nada automatico:
+//   sysctl debug.g15edp_hotplug=1   (sem sudo) no workloop do controlador: tira o bit 0x10 do conector do DDI A, chama o
+//   invokeHotplugHandler(0, 1) da Apple (o mesmo do HPD do DDI A) e devolve o bit. Leitura: 0 = nunca; 2000 + pedidos;
+//   -1 sem simbolos, -2 sem porta/conector, -3 sem controlador. Registro "G15MuxHotplug".
+static mach_vm_address_t g15HotplugFn=0,g15PortByDDIFn=0,g15ControllerPtr=0;
+static int g15HotplugCount=0;
+static IOReturn g15MuxHotplugAction(OSObject *ctl,void *a0,void *,void *,void *) {
+ auto cfg=static_cast<uint32_t *>(a0);
+ const uint32_t before=cfg[5];
+ cfg[5]=before&~0x10U;
+ reinterpret_cast<void (*)(void *,uint32_t,uint32_t)>(g15HotplugFn)(ctl,0,1);
+ const uint32_t after=cfg[5];
+ cfg[5]=before;
+ char line[128];
+ snprintf(line,sizeof(line),"pedido %d: conector idx %u tipo 0x%x flags 0x%x (durante 0x%x)",g15HotplugCount-2000,cfg[0],cfg[4],before,after);
+ IORegistryEntry::getRegistryRoot()->setProperty("G15MuxHotplug",line);
+ SYSLOG("igfx","G15MUX hotplug eDP: %s",line);
+ return kIOReturnSuccess;
+}
+static int g15MuxHotplugSysctl SYSCTL_HANDLER_ARGS {
+ (void)arg1;(void)arg2;
+ int v=g15HotplugCount;
+ const int e=sysctl_handle_int(oidp,&v,0,req);
+ if(e || !req->newptr)return e;
+ if(!g15HotplugFn || !g15PortByDDIFn || !g15ControllerPtr){g15HotplugCount=-1;return ENOENT;}
+ auto port=reinterpret_cast<OSObject *(*)(uint32_t)>(g15PortByDDIFn)(0);
+ if(!port || port->getMetaClass()->getClassSize()<0x580){g15HotplugCount=-2;return ENOENT;}
+ auto cfg=*reinterpret_cast<uint32_t **>(reinterpret_cast<uint8_t *>(port)+0x548);
+ if(!cfg){g15HotplugCount=-2;return ENOENT;}
+ auto ctl=OSDynamicCast(IOService,*reinterpret_cast<OSObject **>(g15ControllerPtr));
+ if(!ctl){g15HotplugCount=-3;return ENOENT;}
+ g15HotplugCount=(g15HotplugCount>=2000?g15HotplugCount:2000)+1;
+ auto wl=ctl->getWorkLoop();
+ if(wl)wl->runAction(g15MuxHotplugAction,ctl,cfg);
+ else g15MuxHotplugAction(ctl,cfg,nullptr,nullptr,nullptr);
+ return 0;
+}
+SYSCTL_PROC(_debug,OID_AUTO,g15edp_hotplug,CTLTYPE_INT|CTLFLAG_RW|CTLFLAG_ANYBODY|CTLFLAG_LOCKED,nullptr,0,g15MuxHotplugSysctl,"I","");
 __attribute__((noinline)) static void g15MuxBoot(KernelPatcher &patcher,size_t index,mach_vm_address_t address,size_t size) {
  g15RecoverDPLinkFn=patcher.solveSymbol(index,"__ZN21AppleIntelFramebuffer13recoverDPLinkEv",address,size);
  patcher.clearError();
  sysctl_register_oid(&sysctl__debug_g15edp_recover);
  IORegistryEntry::getRegistryRoot()->setProperty("G15MuxRecover",g15RecoverDPLinkFn!=0);
+ g15HotplugFn=patcher.solveSymbol(index,"__ZN31AppleIntelFramebufferController20invokeHotplugHandlerEjN14AppleIntelPort8PortModeE",address,size);
+ patcher.clearError();
+ g15PortByDDIFn=patcher.solveSymbol(index,"__ZN14AppleIntelPort12getPortByDDIEj",address,size);
+ patcher.clearError();
+ g15ControllerPtr=patcher.solveSymbol(index,"_gController",address,size);
+ patcher.clearError();
+ sysctl_register_oid(&sysctl__debug_g15edp_hotplug);
+ IORegistryEntry::getRegistryRoot()->setProperty("G15MuxHotplugReady",g15HotplugFn && g15PortByDDIFn && g15ControllerPtr);
 }
 
 // Native DPCD records exclude EDID transactions, which otherwise exhaust the
