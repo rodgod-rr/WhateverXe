@@ -4735,7 +4735,7 @@ static int g15MuxSysctl SYSCTL_HANDLER_ARGS {
  SYSLOG("igfx","G15MUX recoverDPLink no FB0 (workloop %d) r=0x%x pedidos=%d",wl?1:0,r,g15MuxCount-1000);
  return 0;
 }
-SYSCTL_PROC(_debug,OID_AUTO,g15edp_recover,CTLTYPE_INT|CTLFLAG_RW|CTLFLAG_ANYBODY|CTLFLAG_LOCKED,nullptr,0,g15MuxSysctl,"I","");
+SYSCTL_PROC(_debug,OID_AUTO,g15edp_recover,CTLTYPE_INT|CTLFLAG_RW|CTLFLAG_ANYBODY|CTLFLAG_KERN|CTLFLAG_LOCKED,nullptr,0,g15MuxSysctl,"I","");
 // G15 (05/12): com o modo Y armado (debug.g15edp_hotplug=133, depois da troca RTX -> UHD) o flip chega marcado X
 // (FlipTransactionArgs+0x3c = 0) para uma superficie Y; aqui ele vira Y (1) antes da Apple montar o plano, que entao
 // calcula tiling, stride (unidade 128 B) e marcas d'agua de Y. Contador em G15MuxPlaneY.
@@ -4855,7 +4855,7 @@ static int g15MuxHotplugSysctl SYSCTL_HANDLER_ARGS {
  else g15MuxHotplugAction(ctl,cfg,nullptr,nullptr,nullptr);
  return 0;
 }
-SYSCTL_PROC(_debug,OID_AUTO,g15edp_hotplug,CTLTYPE_INT|CTLFLAG_RW|CTLFLAG_ANYBODY|CTLFLAG_LOCKED,nullptr,0,g15MuxHotplugSysctl,"I","");
+SYSCTL_PROC(_debug,OID_AUTO,g15edp_hotplug,CTLTYPE_INT|CTLFLAG_RW|CTLFLAG_ANYBODY|CTLFLAG_KERN|CTLFLAG_LOCKED,nullptr,0,g15MuxHotplugSysctl,"I","");
 __attribute__((noinline)) static void g15MuxBoot(KernelPatcher &patcher,size_t index,mach_vm_address_t address,size_t size) {
  g15RecoverDPLinkFn=patcher.solveSymbol(index,"__ZN21AppleIntelFramebuffer13recoverDPLinkEv",address,size);
  patcher.clearError();
