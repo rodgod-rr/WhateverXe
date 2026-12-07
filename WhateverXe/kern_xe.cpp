@@ -4931,14 +4931,52 @@ static bool g15AuxHpd(void *port){
  g15AuxStat[5]++;
  return true;
 }
+// Copia persistente (07/12): com a troca atrasada do boot o FB0 da Intel so' sobe depois do painel ir para a RTX e nunca
+// le o painel. =3 publica o espelho em G15AuxProxyDump ('G15A', versao 1, espelho, validos, EDID, blocos EDID); o
+// tools/macos-auxproxy-grava.sh poe isso no config.plist (DeviceProperties da UHD, "g15-auxproxy") e, no =2, o que
+// faltar no espelho vem dessa copia.
+struct G15AuxBlob {uint32_t magic,version;uint8_t mirror[7][256],valid[7][32],edid[256];uint32_t edidValid;};
+static void g15AuxDump(){
+ auto b=IOMalloc(sizeof(G15AuxBlob));if(!b)return;memset(b,0,sizeof(G15AuxBlob));
+ auto d=static_cast<G15AuxBlob *>(b);d->magic=0x41353147U;d->version=1;
+ memcpy(d->mirror,g15AuxMirror,sizeof(g15AuxMirror));memcpy(d->valid,g15AuxValid,sizeof(g15AuxValid));
+ memcpy(d->edid,g15AuxEdid,sizeof(g15AuxEdid));d->edidValid=g15AuxEdidValid;
+ IORegistryEntry::getRegistryRoot()->setProperty("G15AuxProxyDump",b,sizeof(G15AuxBlob));
+ IOFree(b,sizeof(G15AuxBlob));
+}
+static uint32_t g15AuxSeeded=0;
+static void g15AuxSeed(){
+ if(g15AuxSeeded)return;
+ auto m=IOService::serviceMatching("IOPCIDevice");auto it=m?IOService::getMatchingServices(m):nullptr;OSSafeReleaseNULL(m);
+ OSData *data=nullptr;
+ while(it && !data){
+  auto e=OSDynamicCast(IORegistryEntry,it->getNextObject());if(!e)break;
+  data=OSDynamicCast(OSData,e->getProperty("g15-auxproxy"));
+ }
+ if(!data || data->getLength()!=sizeof(G15AuxBlob)){OSSafeReleaseNULL(it);g15AuxSeeded=data?2:3;return;}
+ auto d=static_cast<const G15AuxBlob *>(data->getBytesNoCopy());
+ if(d->magic!=0x41353147U || d->version!=1){OSSafeReleaseNULL(it);g15AuxSeeded=4;return;}
+ for(int p=0;p<7;p++)for(int i=0;i<256;i++){
+  const uint8_t bit=static_cast<uint8_t>(1U<<(i&7));
+  if((d->valid[p][i>>3]&bit) && !(g15AuxValid[p][i>>3]&bit)){g15AuxMirror[p][i]=d->mirror[p][i];g15AuxValid[p][i>>3]|=bit;}
+ }
+ if(!(g15AuxEdidValid&1) && (d->edidValid&1))memcpy(g15AuxEdid,d->edid,128);
+ if(!(g15AuxEdidValid&2) && (d->edidValid&2))memcpy(g15AuxEdid+128,d->edid+128,128);
+ g15AuxEdidValid|=d->edidValid&3;
+ OSSafeReleaseNULL(it);
+ g15AuxSeeded=1;
+}
 static int g15AuxSysctl SYSCTL_HANDLER_ARGS {
  (void)arg1;(void)arg2;
  int v=g15AuxMode;
  const int e=sysctl_handle_int(oidp,&v,0,req);
  if(e || !req->newptr)return e;
- if(v<0 || v>2)return EINVAL;
+ if(v<0 || v>3)return EINVAL;
+ if(v==3){g15AuxDump();return 0;}
+ if(v==2)g15AuxSeed();
  g15AuxMode=v;g15AuxPublish();
- SYSLOG("igfx","G15MUX proxy de AUX do eDP: modo %d (faltas %u, ultima 0x%x)",v,g15AuxStat[2],g15AuxStat[3]);
+ IORegistryEntry::getRegistryRoot()->setProperty("G15AuxProxySeed",g15AuxSeeded,32);
+ SYSLOG("igfx","G15MUX proxy de AUX do eDP: modo %d (faltas %u, ultima 0x%x, copia %u)",v,g15AuxStat[2],g15AuxStat[3],g15AuxSeeded);
  return 0;
 }
 SYSCTL_PROC(_debug,OID_AUTO,g15edp_auxproxy,CTLTYPE_INT|CTLFLAG_RW|CTLFLAG_ANYBODY|CTLFLAG_KERN|CTLFLAG_LOCKED,nullptr,0,g15AuxSysctl,"I","");
