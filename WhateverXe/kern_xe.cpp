@@ -15058,7 +15058,9 @@ __attribute__((noinline)) void XE::g15AdlsFbBoot(KernelPatcher &patcher,size_t i
      adlsDC6On=patcher.solveSymbol<mach_vm_address_t>(index,"__ZN31AppleIntelFramebufferController11enableHWDC6Ev",address,size);
      adlsDC6Off=patcher.solveSymbol<mach_vm_address_t>(index,"__ZN31AppleIntelFramebufferController12disableHWDC6Ev",address,size);
      g15PsrBoot(patcher,index,address,size,orgTGLFastRegisterWrite!=0); // G15 PSR: so com o boot-arg wexg15psr
-     g15MuxBoot(patcher,index,address,size); // G15 mux PS8461E: sysctl debug.g15edp_recover (recoverDPLink da Apple)
+     // G15 mux PS8461E (projeto em standby desde 07/12): ganchos de plano e VBL, sonda G15MuxVbl e os sysctl de troca
+     // (debug.g15edp_recover/hotplug/auxproxy) so com -wex-g15-mux (ou -wex-g15-auxproxy, que o inclui)
+     if(checkKernelArgument("-wex-g15-mux") || checkKernelArgument("-wex-g15-auxproxy"))g15MuxBoot(patcher,index,address,size);
      g15PcBoot(patcher,index,address,size,orgTGLRegisterWrite); // G15 #131 passo 1: par do doador antes de cada flip
      g15XtBoot(); // G15 #131 (22/11): console regravado no layout X na tomada do painel
      g15MeBoot(patcher,index,address,size); // G15 (25/11): registro das chamadas ao Intel ME (FairPlay/VAME)
