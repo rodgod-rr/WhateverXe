@@ -4856,6 +4856,92 @@ static int g15MuxHotplugSysctl SYSCTL_HANDLER_ARGS {
  return 0;
 }
 SYSCTL_PROC(_debug,OID_AUTO,g15edp_hotplug,CTLTYPE_INT|CTLFLAG_RW|CTLFLAG_ANYBODY|CTLFLAG_KERN|CTLFLAG_LOCKED,nullptr,0,g15MuxHotplugSysctl,"I","");
+// G15 (07/12): proxy de AUX do eDP para notebook com mux (opcao A do gmux). Com o painel chaveado para a outra GPU o
+// AUX da porta 0 fica sem ninguem do outro lado: o probe da Apple (setDPPowerState 0x600 + getDPSinkCount 0x200) falha,
+// o displaypolicyd nao identifica a tela (bad:f00d -> No_Media_Mode) e a UHD fica offline para o AGC. No Mac o gmux deixa
+// a GPU inativa alcancar o AUX do painel; aqui o mux leva tudo junto, entao o WEX responde no lugar do painel.
+// So com -wex-g15-auxproxy. Modo 1 (inicial): cada leitura/escrita DPCD e EDID bem sucedida da porta 0 vai para um
+// espelho. Modo 2 (debug.g15edp_auxproxy=2, escrito pelo driver do mux ANTES de levar o painel): readAUX/writeAUX/EDID/
+// HPD da porta 0 sao respondidos pelo espelho, com link treinado (0x202-0x207 e ESI), sem PSR (0x070) e escritas
+// aceitas; o que nao estiver no espelho vira 0 e conta como falta. =1 volta ao painel real. Estado em G15AuxProxy:
+// {modo, bytes no espelho, blocos EDID, lidas servidas, escritas aceitas, faltas, ultima falta, EDID servido, HPD}.
+static const uint16_t g15AuxPages[]={0x00,0x01,0x02,0x06,0x07,0x20,0x22};
+static uint8_t g15AuxMirror[7][256];static uint8_t g15AuxValid[7][32];
+static uint8_t g15AuxEdid[256];static volatile uint32_t g15AuxEdidValid=0;
+static volatile int g15AuxMode=0;
+static volatile uint32_t g15AuxStat[6]={0};
+static int g15AuxPage(uint32_t a){for(int i=0;i<7;i++)if((a>>8)==g15AuxPages[i])return i;return -1;}
+static bool g15AuxPort0(void *port){
+ if(!port)return false;
+ auto cfg=*reinterpret_cast<uint32_t **>(static_cast<uint8_t *>(port)+0x548);
+ return cfg && cfg[0]==0;
+}
+static void g15AuxPublish(){
+ uint32_t n=0;for(int p=0;p<7;p++)for(int i=0;i<32;i++)n+=__builtin_popcount(g15AuxValid[p][i]);
+ uint32_t v[9]={static_cast<uint32_t>(g15AuxMode),n,g15AuxEdidValid,g15AuxStat[0],g15AuxStat[1],g15AuxStat[2],
+  g15AuxStat[3],g15AuxStat[4],g15AuxStat[5]};
+ IORegistryEntry::getRegistryRoot()->setProperty("G15AuxProxy",v,sizeof(v));
+}
+static void g15AuxStore(uint32_t a,const uint8_t *b,uint32_t n){
+ for(uint32_t i=0;i<n;i++){
+  const uint32_t x=a+i;const int p=g15AuxPage(x);if(p<0)continue;
+  g15AuxMirror[p][x&0xFF]=b[i];g15AuxValid[p][(x&0xFF)>>3]|=static_cast<uint8_t>(1U<<(x&7));
+ }
+}
+static void g15AuxRecord(void *port,uint32_t a,const void *d,uint32_t n,uint32_t r){
+ if(g15AuxMode!=1 || r || !d || !n || n>0x100 || !g15AuxPort0(port))return;
+ g15AuxStore(a,static_cast<const uint8_t *>(d),n);
+}
+static uint8_t g15AuxByte(uint32_t x){
+ static const uint8_t st[8]={0x01,0x00,0x77,0x77,0x01,0x00,0x00,0x00};   // 0x200-0x207: 1 tela, CR/EQ/simbolo ok, alinhado
+ if(x>=0x200 && x<=0x207)return st[x-0x200];
+ if(x==0x2002)return 0x01;                                              // SINK_COUNT_ESI
+ if(x>=0x2003 && x<=0x2005)return 0;                                    // sem IRQ pendente
+ if(x>=0x200C && x<=0x200F)return st[x-0x200C+2];                       // status de link (ESI)
+ if(x==0x070 || x==0x071 || (x>=0x2006 && x<=0x200B))return 0;          // sem PSR
+ const int p=g15AuxPage(x);
+ if(p>=0 && (g15AuxValid[p][(x&0xFF)>>3]&(1U<<(x&7))))return g15AuxMirror[p][x&0xFF];
+ if(__sync_add_and_fetch(&g15AuxStat[2],1)<=256){g15AuxStat[3]=x;g15AuxPublish();}
+ return 0;
+}
+static bool g15AuxServe(void *port,bool write,uint32_t a,void *d,uint32_t n,uint32_t &r){
+ if(g15AuxMode!=2 || !g15AuxPort0(port))return false;
+ if(!d || !n || n>0x100){r=kIOReturnBadArgument;return true;}
+ auto b=static_cast<uint8_t *>(d);
+ if(write){g15AuxStore(a,b,n);__sync_add_and_fetch(&g15AuxStat[1],1);}
+ else{for(uint32_t i=0;i<n;i++)b[i]=g15AuxByte(a+i);__sync_add_and_fetch(&g15AuxStat[0],1);}
+ r=kIOReturnSuccess;
+ return true;
+}
+static void g15AuxEdidRecord(void *port,uint32_t offset,const uint8_t *d,uint32_t n,uint32_t r){
+ if(g15AuxMode!=1 || r || !d || !n || offset+n>sizeof(g15AuxEdid) || !g15AuxPort0(port))return;
+ memcpy(g15AuxEdid+offset,d,n);
+ if(offset==0 && n>=128)g15AuxEdidValid|=1;
+ if(offset<=128 && offset+n>=256)g15AuxEdidValid|=2;
+}
+static bool g15AuxEdidServe(void *port,uint32_t offset,uint8_t *d,uint32_t n,uint32_t &r){
+ if(g15AuxMode!=2 || !g15AuxPort0(port))return false;
+ const uint32_t need=(offset<128?1:0)|(offset+n>128?2:0);
+ if(!d || offset+n>sizeof(g15AuxEdid) || (g15AuxEdidValid&need)!=need)return false;   // sem copia: segue o caminho real
+ memcpy(d,g15AuxEdid+offset,n);g15AuxStat[4]++;r=kIOReturnSuccess;
+ return true;
+}
+static bool g15AuxHpd(void *port){
+ if(g15AuxMode!=2 || !g15AuxPort0(port))return false;
+ g15AuxStat[5]++;
+ return true;
+}
+static int g15AuxSysctl SYSCTL_HANDLER_ARGS {
+ (void)arg1;(void)arg2;
+ int v=g15AuxMode;
+ const int e=sysctl_handle_int(oidp,&v,0,req);
+ if(e || !req->newptr)return e;
+ if(v<0 || v>2)return EINVAL;
+ g15AuxMode=v;g15AuxPublish();
+ SYSLOG("igfx","G15MUX proxy de AUX do eDP: modo %d (faltas %u, ultima 0x%x)",v,g15AuxStat[2],g15AuxStat[3]);
+ return 0;
+}
+SYSCTL_PROC(_debug,OID_AUTO,g15edp_auxproxy,CTLTYPE_INT|CTLFLAG_RW|CTLFLAG_ANYBODY|CTLFLAG_KERN|CTLFLAG_LOCKED,nullptr,0,g15AuxSysctl,"I","");
 __attribute__((noinline)) static void g15MuxBoot(KernelPatcher &patcher,size_t index,mach_vm_address_t address,size_t size) {
  g15RecoverDPLinkFn=patcher.solveSymbol(index,"__ZN21AppleIntelFramebuffer13recoverDPLinkEv",address,size);
  patcher.clearError();
@@ -4886,6 +4972,7 @@ __attribute__((noinline)) static void g15MuxBoot(KernelPatcher &patcher,size_t i
   IORegistryEntry::getRegistryRoot()->setProperty("G15MuxVblHook",ok);
  }
  sysctl_register_oid(&sysctl__debug_g15edp_hotplug);
+ if(checkKernelArgument("-wex-g15-auxproxy")){g15AuxMode=1;sysctl_register_oid(&sysctl__debug_g15edp_auxproxy);g15AuxPublish();}
  IORegistryEntry::getRegistryRoot()->setProperty("G15MuxHotplugReady",g15HotplugFn && g15PortByDDIFn && g15ControllerPtr);
 }
 
@@ -20506,6 +20593,7 @@ bool XE::wrapTGLHDCP2Init(void *hdcp, void *path) {
 
 
 uint32_t XE::wrapTGLHPDState(void *port) {
+	if (g15AuxHpd(port)) return 1;
 	auto caller = __builtin_return_address(0);
 	tglConnectionRecord(port, 1, false, 0, 0, caller);
 	const auto result = FunctionCast(wrapTGLHPDState, callbackXE->orgTGLHPDState)(port);
@@ -21074,8 +21162,11 @@ uint32_t XE::wrapTGLRunAUX(void *port, uint32_t command, uint32_t *packet, uint3
 }
 
 uint32_t XE::wrapTGLEDID(void *port, uint32_t address, uint32_t offset, uint8_t *data, uint32_t length) {
+	uint32_t served;
+	if (g15AuxEdidServe(port, offset, data, length, served)) return served;
 	tglAUXRecord(port, 4, false, 0, address, offset);
 	const auto result = FunctionCast(wrapTGLEDID, callbackXE->orgTGLEDID)(port, address, offset, data, length);
+	g15AuxEdidRecord(port, offset, data, length, result);
 	tglAUXRecord(port, 4, true, result, address, offset);
 	tglAUXPublish();
 	auto config = *reinterpret_cast<uint32_t **>(static_cast<uint8_t *>(port) + 0x548);
@@ -24023,21 +24114,27 @@ void XE::wrapTGLEnablePipe(void *controller, void *fb, void *path, const void *t
 
 uint32_t XE::wrapTGLReadAUX(void *port, uint32_t address, void *data, uint32_t length) {
 	auto caller = __builtin_return_address(0);
+	uint32_t served;
+	if (g15AuxServe(port, false, address, data, length, served)) return served;
 	tglDPCDRecord(port, address, data, length, false, false, 0, caller);
 	const auto r = tglInvokeBootstrapAUX(callbackXE->tglBootstrapAUXReady, 0, port, [&] {
 		return FunctionCast(wrapTGLReadAUX, callbackXE->orgTGLReadAUX)(port, address, data, length);
 	});
 	tglDPCDRecord(port, address, data, length, false, true, r, caller);
+	g15AuxRecord(port, address, data, length, r);
 	return r;
 }
 
 uint32_t XE::wrapTGLWriteAUX(void *port, uint32_t address, void *data, uint32_t length) {
 	auto caller = __builtin_return_address(0);
+	uint32_t served;
+	if (g15AuxServe(port, true, address, data, length, served)) return served;
 	tglDPCDRecord(port, address, data, length, true, false, 0, caller);
 	const auto r = tglInvokeBootstrapAUX(callbackXE->tglBootstrapAUXReady, 1, port, [&] {
 		return FunctionCast(wrapTGLWriteAUX, callbackXE->orgTGLWriteAUX)(port, address, data, length);
 	});
 	tglDPCDRecord(port, address, data, length, true, true, r, caller);
+	g15AuxRecord(port, address, data, length, r);
 	return r;
 }
 
