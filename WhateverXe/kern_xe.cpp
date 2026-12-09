@@ -4463,6 +4463,24 @@ static int g15PcInfoSysctl SYSCTL_HANDLER_ARGS {
 }
 SYSCTL_PROC(_debug,OID_AUTO,g15pcode_info,CTLTYPE_STRING|CTLFLAG_RD|CTLFLAG_LOCKED,nullptr,0,g15PcInfoSysctl,"A","");
 
+// G15 (08/12): memoria unificada da UHD. A Apple tira de gPlatformInformationList(+0x1C) os 1536 MB que vao para o
+// VRAM,totalMB e para o IntelSharedMemInfo (+4) do acelerador (IGMemoryManager+0x30). O campo e de 32 bits: teto de
+// 4095 MB. So com o boot-arg wexg15unimem=<MB> (sem ele nada muda); registro G15UnifiedMem = MB pedido (0 = sem gancho).
+static mach_vm_address_t g15OrgUniMem;
+static uint32_t g15UniMemBytes;
+static uint32_t g15UniMem(void *controller) {
+ return g15UniMemBytes ? g15UniMemBytes : reinterpret_cast<uint32_t(*)(void *)>(g15OrgUniMem)(controller);
+}
+__attribute__((noinline)) static void g15UniMemBoot(KernelPatcher &patcher,size_t index,mach_vm_address_t address,size_t size) {
+ uint32_t mb=0;
+ if(!PE_parse_boot_argn("wexg15unimem",&mb,sizeof(mb)) || mb<256)return;
+ if(mb>4095)mb=4095;
+ KernelPatcher::RouteRequest r("__ZN31AppleIntelFramebufferController20getUnifiedMemorySizeEv",g15UniMem,g15OrgUniMem);
+ const bool ok=patcher.routeMultiple(index,&r,1,address,size);patcher.clearError();
+ if(ok)g15UniMemBytes=mb<<20;
+ uint32_t pub=ok?mb:0;
+ IORegistryEntry::getRegistryRoot()->setProperty("G15UnifiedMem",&pub,sizeof(pub));
+}
 __attribute__((noinline)) static void g15PsrBoot(KernelPatcher &patcher,size_t index,mach_vm_address_t address,size_t size,bool fastWrRouted) {
  uint32_t psr=0;
  if(!PE_parse_boot_argn("wexg15psr",&psr,sizeof(psr)))return;
@@ -15120,6 +15138,7 @@ __attribute__((noinline)) void XE::g15AdlsFbBoot(KernelPatcher &patcher,size_t i
      adlsDC6On=patcher.solveSymbol<mach_vm_address_t>(index,"__ZN31AppleIntelFramebufferController11enableHWDC6Ev",address,size);
      adlsDC6Off=patcher.solveSymbol<mach_vm_address_t>(index,"__ZN31AppleIntelFramebufferController12disableHWDC6Ev",address,size);
      g15PsrBoot(patcher,index,address,size,orgTGLFastRegisterWrite!=0); // G15 PSR: so com o boot-arg wexg15psr
+     g15UniMemBoot(patcher,index,address,size); // G15 (08/12): memoria da UHD, so com wexg15unimem=<MB>
      // G15 mux PS8461E (projeto em standby desde 07/12): ganchos de plano e VBL, sonda G15MuxVbl e os sysctl de troca
      // (debug.g15edp_recover/hotplug/auxproxy) so com -wex-g15-mux (ou -wex-g15-auxproxy, que o inclui)
      if(checkKernelArgument("-wex-g15-mux") || checkKernelArgument("-wex-g15-auxproxy"))g15MuxBoot(patcher,index,address,size);
