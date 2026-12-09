@@ -4291,6 +4291,68 @@ __attribute__((noinline)) static void g15IecpInit() {
  sysctl_register_oid(&sysctl__debug_g15iecp_info);
  uint64_t dl;clock_interval_to_deadline(60000,1000000,&dl);thread_call_enter_delayed(g15IecpCall,dl);
 }
+// G15 (09/12): vigia de semaforo (WEX #239). Todo envio da Apple poe no anel um MI_SEMAPHORE_WAIT (poll, >=) no stamp do
+// envio anterior (IGHardwareRingBuffer::serializeSubmission) e so o PIPE_CONTROL desse envio libera; se ele for descartado
+// (processo morto, contexto solto, reset), o motor espera para sempre. A Apple tem o "chute" (clearSemaphoreWait: RING_CTL
+// com o bit 10 RING_WAIT_SEMAPHORE) mas nunca o chama. Aqui: a cada 250 ms le RING_CTL e ACTHD do RCS e do BCS; com o
+// bit 10 ligado e o ACTHD parado por g15SemKickMs (1000), grava RING_CTL como a Apple ((v & ~0xC00) | 0x400) sob
+// forcewake proprio. So MMIO (sem ponteiro para memoria da Apple). docs/engenharia/semaforo-stamps.md.
+//   sysctl debug.g15semkick=0|1|2 (desligado | so observa | chuta; padrao 2; -wex-g15-nosemkick comeca em 0)
+//   sysctl debug.g15semkick_info (rastro)
+static thread_call_t g15SemKickCall=nullptr;
+static int g15SemKickMode=2;
+static const uint32_t g15SemKickMs=1000,g15SemKickPeriod=250;
+struct G15SemKickEng {uint32_t base,acthd,stuckMs,det,kick,ok,lastCtl,lastAct;};
+static G15SemKickEng g15SemKickE[2]={{0x2000,0,0,0,0,0,0,0},{0x22000,0,0,0,0,0,0,0}};
+static uint32_t g15SemKickN[3];   // voltas, d3/sem_bar, sem_ack
+static void g15SemKickTimer(thread_call_param_t,thread_call_param_t) {
+ ++g15SemKickN[0];
+ volatile uint8_t *b=(g15SemKickMode>0)?g15KcrBar():nullptr;
+ if(g15SemKickMode>0 && (!b || g15KR(b,0x2000+0x3C)==~0U))++g15SemKickN[1];
+ else if(b) {
+  for(auto &e:g15SemKickE) {
+   const uint32_t ctl=g15KR(b,e.base+0x3C),act=g15KR(b,e.base+0x74);
+   if(ctl!=~0U && (ctl&1) && (ctl&0x400) && act==e.acthd) e.stuckMs+=g15SemKickPeriod;
+   else e.stuckMs=0;
+   e.acthd=act;
+   if(e.stuckMs<g15SemKickMs)continue;
+   ++e.det;e.lastCtl=ctl;e.lastAct=act;e.stuckMs=0;
+   if(g15SemKickMode<2)continue;
+   if(!g15KcrFw(b,true)){++g15SemKickN[2];g15KcrFw(b,false);continue;}
+   const uint32_t c2=g15KR(b,e.base+0x3C);
+   if(c2!=~0U && (c2&0x400)) {
+    g15KW(b,e.base+0x3C,(c2&~0xC00U)|0x400U);++e.kick;
+    IODelay(50);
+    if(!(g15KR(b,e.base+0x3C)&0x400))++e.ok;
+   }
+   g15KcrFw(b,false);
+   SYSLOG("igfx","G15SemKick motor 0x%x ctl %08x acthd %08x modo %d",e.base,ctl,act,g15SemKickMode);
+  }
+ }
+ uint64_t dl;clock_interval_to_deadline(g15SemKickPeriod,1000000,&dl);
+ thread_call_enter_delayed(g15SemKickCall,dl);
+}
+static int g15SemKickSysctl SYSCTL_HANDLER_ARGS {
+ (void)arg1;(void)arg2;(void)oidp;
+ if(req->newptr){int a=0;const int e=SYSCTL_IN(req,&a,sizeof(a));if(e)return e;if(a>=0 && a<=2)g15SemKickMode=a;}
+ return SYSCTL_OUT(req,&g15SemKickMode,sizeof(g15SemKickMode));
+}
+static int g15SemKickSysctlInfo SYSCTL_HANDLER_ARGS {
+ (void)arg1;(void)arg2;(void)oidp;char t[256];const auto &r=g15SemKickE[0],&c=g15SemKickE[1];
+ snprintf(t,sizeof(t),"modo %d | voltas %u d3 %u sem_ack %u | RCS det %u chutes %u ok %u ctl %08x acthd %08x | BCS det %u chutes %u ok %u ctl %08x acthd %08x",
+  g15SemKickMode,g15SemKickN[0],g15SemKickN[1],g15SemKickN[2],r.det,r.kick,r.ok,r.lastCtl,r.lastAct,c.det,c.kick,c.ok,c.lastCtl,c.lastAct);
+ return SYSCTL_OUT(req,t,strlen(t)+1);
+}
+SYSCTL_PROC(_debug,OID_AUTO,g15semkick,CTLTYPE_INT|CTLFLAG_RW|CTLFLAG_LOCKED,nullptr,0,g15SemKickSysctl,"I","");
+SYSCTL_PROC(_debug,OID_AUTO,g15semkick_info,CTLTYPE_STRING|CTLFLAG_RD|CTLFLAG_LOCKED,nullptr,0,g15SemKickSysctlInfo,"A","");
+__attribute__((noinline)) static void g15SemKickInit() {
+ if(g15SemKickCall)return;
+ if(checkKernelArgument("-wex-g15-nosemkick"))g15SemKickMode=0;
+ g15SemKickCall=thread_call_allocate(g15SemKickTimer,nullptr);
+ if(!g15SemKickCall)return;
+ sysctl_register_oid(&sysctl__debug_g15semkick);sysctl_register_oid(&sysctl__debug_g15semkick_info);
+ uint64_t dl;clock_interval_to_deadline(60000,1000000,&dl);thread_call_enter_delayed(g15SemKickCall,dl);
+}
 static IOReturn g15MeProbeGated(OSObject *o,void *a0,void *,void *,void *) {
  const uint32_t mode=static_cast<uint32_t>(reinterpret_cast<uintptr_t>(a0));
  uint32_t req[6]={0};uint32_t len=16;
@@ -13551,6 +13613,7 @@ __attribute__((noinline)) static void g15AccelExtras(KernelPatcher &patcher,size
     installTGLHangWakeFix(patcher,index,address,size);
     g15UniMemAccelBoot(patcher,index,address,size);
     g15IecpInit();   // Wa_14011060649
+    g15SemKickInit();   // vigia de semaforo (#239)
 }
 
 static bool installTGLHeapDepthResolve(KernelPatcher &patcher, KernelPatcher::KextInfo *graphics, size_t index, mach_vm_address_t address, size_t size) {
