@@ -4247,6 +4247,50 @@ static bool g15KcrFw(volatile uint8_t *b,bool on) {
  for(unsigned t=0;t<500;++t){if((g15KR(b,0x130044)&0x80) && (g15KR(b,0xD84)&0x80))return true;IODelay(100);}
  return false;
 }
+// G15 (09/12): Wa_14011060649 (i915 gen12_gt_workarounds_init, tgl/rkl/adl-s/adl-p): VDBOX_CGCTL3F10 (base+0x3F10) bit 22
+// IECPUNIT_CLKGATE_DIS nos VCS pares. No G15 (A78B) so ha o VCS0 (0x1C0000). Lido na maquina com o VCS0 acordado: 0 (nem a
+// Apple nem o firmware ligam; docs/engenharia, mapa i915 x macOS). E WA de GT (nao vai no regset do GuC), por isso fica no
+// WEX. Aplicado 60 s depois da carga e conferido a cada 60 s com forcewake proprio do VDBOX0 (0xA540, ack 0xD50, bit 7;
+// a Apple usa outros bits): se o bit sumir (reset de motor/GT, repouso), regrava e conta. BAR ausente, ack falho ou
+// leitura 0xFFFFFFFF (GPU em D3) = pula a vez. -wex-g15-noiecp desliga. Rastro: sysctl debug.g15iecp_info.
+static thread_call_t g15IecpCall=nullptr;
+static uint32_t g15IecpStat[8];   // voltas, gravacoes, regravacoes, sem_bar, sem_ack, d3, antes(ultima gravacao), atual
+static void g15IecpTimer(thread_call_param_t,thread_call_param_t) {
+ ++g15IecpStat[0];
+ volatile uint8_t *b=g15KcrBar();
+ if(!b){++g15IecpStat[3];}
+ else if(g15KR(b,0xD50)==~0U){++g15IecpStat[5];}
+ else {
+  g15KW(b,0xA540,0x00800080);
+  bool ack=false;
+  for(unsigned t=0;t<500;++t){if(g15KR(b,0xD50)&0x80){ack=true;break;}IODelay(20);}
+  if(!ack)++g15IecpStat[4];
+  else {
+   const uint32_t v=g15KR(b,0x1C3F10);
+   if(v!=~0U && !(v&(1U<<22))) {
+    g15KW(b,0x1C3F10,v|(1U<<22));
+    ++g15IecpStat[g15IecpStat[1]?2:1];g15IecpStat[6]=v;
+   }
+   g15IecpStat[7]=g15KR(b,0x1C3F10);
+  }
+  g15KW(b,0xA540,0x00800000);
+ }
+ uint64_t dl;clock_interval_to_deadline(60000,1000000,&dl);thread_call_enter_delayed(g15IecpCall,dl);
+}
+static int g15IecpSysctlInfo SYSCTL_HANDLER_ARGS {
+ (void)arg1;(void)arg2;(void)oidp;char t[200];const uint32_t *x=g15IecpStat;
+ snprintf(t,sizeof(t),"on %d | voltas %u | gravacoes %u regravacoes %u | sem_bar %u sem_ack %u d3 %u | antes %08x atual %08x",
+  g15IecpCall?1:0,x[0],x[1],x[2],x[3],x[4],x[5],x[6],x[7]);
+ return SYSCTL_OUT(req,t,strlen(t)+1);
+}
+SYSCTL_PROC(_debug,OID_AUTO,g15iecp_info,CTLTYPE_STRING|CTLFLAG_RD|CTLFLAG_LOCKED,nullptr,0,g15IecpSysctlInfo,"A","");
+__attribute__((noinline)) static void g15IecpInit() {
+ if(g15IecpCall || checkKernelArgument("-wex-g15-noiecp"))return;
+ g15IecpCall=thread_call_allocate(g15IecpTimer,nullptr);
+ if(!g15IecpCall)return;
+ sysctl_register_oid(&sysctl__debug_g15iecp_info);
+ uint64_t dl;clock_interval_to_deadline(60000,1000000,&dl);thread_call_enter_delayed(g15IecpCall,dl);
+}
 static IOReturn g15MeProbeGated(OSObject *o,void *a0,void *,void *,void *) {
  const uint32_t mode=static_cast<uint32_t>(reinterpret_cast<uintptr_t>(a0));
  uint32_t req[6]={0};uint32_t len=16;
@@ -13506,6 +13550,7 @@ __attribute__((noinline)) static void installTGLHangWakeFix(KernelPatcher &patch
 __attribute__((noinline)) static void g15AccelExtras(KernelPatcher &patcher,size_t index,mach_vm_address_t address,size_t size) {
     installTGLHangWakeFix(patcher,index,address,size);
     g15UniMemAccelBoot(patcher,index,address,size);
+    g15IecpInit();   // Wa_14011060649
 }
 
 static bool installTGLHeapDepthResolve(KernelPatcher &patcher, KernelPatcher::KextInfo *graphics, size_t index, mach_vm_address_t address, size_t size) {
