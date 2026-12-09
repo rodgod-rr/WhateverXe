@@ -56,12 +56,12 @@ int main() {
         assert(!service((std::string(root)+web).c_str(), Client::WebKitGPU));
     assert(!service(nullptr, Client::WebKitGPU));
     const std::string mtl = "/Library/GPUBundles/AppleIntelTGLGraphicsMTLDriver.bundle/Contents/MacOS/";
-    for (auto name : {"AppleIntelTGLGraphicsMTLDriver", "descriptor.dylib", "impostor.dylib", "impostor-real.dylib", "libigdmd.dylib"}) {
+    for (auto name : {"AppleIntelTGLGraphicsMTLDriver", "descriptor.dylib", "impostor.dylib", "impostor-real.dylib", "libigdmd.dylib", "CS"}) {
         assert(clientForFile((mtl+name).c_str(), true) == Client::WebKitGPU);
         assert(clientForFile(("/System/Volumes/Data"+mtl+name).c_str(), true) == Client::WebKitGPU);
         assert(clientForFile((mtl+name).c_str(), false) == Client::None);
     }
-    for (auto name : {"", "other.dylib", "descriptor.dylib.old", "impostor-real.dylib.old", "../Info.plist"})
+    for (auto name : {"", "other.dylib", "descriptor.dylib.old", "impostor-real.dylib.old", "CS.old", "../Info.plist"})
         assert(clientForFile((mtl+name).c_str(), true) == Client::None);
     const std::string vame = "/Library/GPUBundles/AppleIntelTGLGraphicsVAME.bundle/Contents/MacOS/";
     assert(clientForFile((vame+"AppleIntelTGLGraphicsVAME").c_str(), true) == Client::WebKitGPU);

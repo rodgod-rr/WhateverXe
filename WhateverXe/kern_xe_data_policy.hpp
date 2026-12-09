@@ -56,7 +56,10 @@ inline Client clientForFile(const char *path, bool executable) {
     // G15 (26/11): impostor-real.dylib is the original impostor, renamed when the G15 stencilfix shim took the
     // impostor.dylib name (the shim re-exports it); without it the Metal driver fails to load in WebKit GPU (no WebGL).
     return !strcmp(path, "AppleIntelTGLGraphicsMTLDriver") || !strcmp(path, "descriptor.dylib") ||
-        !strcmp(path, "impostor.dylib") || !strcmp(path, "impostor-real.dylib") || !strcmp(path, "libigdmd.dylib") ?
+        !strcmp(path, "impostor.dylib") || !strcmp(path, "impostor-real.dylib") || !strcmp(path, "libigdmd.dylib") ||
+        // G15 (09/12, macintelk #294): Graphics 0.4.6 links @loader_path/CS (counter sets) from the Metal driver; without
+        // it in the list the WebKit GPU process cannot load the driver.
+        !strcmp(path, "CS") ?
         Client::WebKitGPU : Client::None;
 }
 inline bool readOnly(int mode) { return mode == 1; } // FREAD, no create/truncate/write flags.
