@@ -4475,7 +4475,7 @@ static uint32_t g15UniMem(void *controller) {
 __attribute__((noinline)) static void g15UniMemBoot(KernelPatcher &patcher,size_t index,mach_vm_address_t address,size_t size) {
  uint32_t mb=0;
  if(!PE_parse_boot_argn("wexg15unimem",&mb,sizeof(mb)) || mb<256)return;
- if(mb>4095)mb=4095;
+ if(mb>4095)return;   // acima de 4 GB: so o gancho do acelerador (g15UniMemAccelBoot), sem rota aqui
  KernelPatcher::RouteRequest r("__ZN31AppleIntelFramebufferController20getUnifiedMemorySizeEv",g15UniMem,g15OrgUniMem);
  const bool ok=patcher.routeMultiple(index,&r,1,address,size);patcher.clearError();
  if(ok)g15UniMemBytes=mb<<20;
@@ -13462,8 +13462,50 @@ __attribute__((noinline)) static bool installTGLHangWakeFixCore(KernelPatcher &p
     return ok;
 }
 
+// G15 (09/12): memoria unificada acima de 4 GB. O framebuffer entrega o tamanho em 32 bits (IntelSharedMemInfo+4), mas o
+// IGMemoryManager guarda em 64 bits (+0x30) e dali em diante tudo e 64 bits (populateAccelConfig -> IOAccelConfig+0x20 =
+// accel+0xca8 -> get_config do Metal, totalTextureMemory, orcamento de residencia); nenhum uso como limite de GGTT. Leitores
+// de 32 bits (tmpTotalVRAM, um movl no AVC PAK) veem a parte baixa: 8191 MB -> 0xFFF00000 = 4095 MB, como hoje. Com
+// wexg15unimem=<MB> acima de 4095 (teto 8191): rota no IGMemoryManager::init grava +0x30 em 64 bits depois do original e
+// republica VRAM,totalMB no acelerador. Bytes do init conferidos (movl 0x4(%r15),%ecx; movq %rcx,0x30(%r14) em 0xE5B6).
+static mach_vm_address_t g15OrgMmInit;
+static uint64_t g15UniMem64;
+static uint32_t g15UniMemAccelN[2];   // inits vistos, inits ajustados
+static bool g15MmInit(void *mm,void *accel,const void *shared,const void *stolen) {
+ const bool ok=reinterpret_cast<bool(*)(void *,void *,const void *,const void *)>(g15OrgMmInit)(mm,accel,shared,stolen);
+ ++g15UniMemAccelN[0];
+ if(ok && g15UniMem64 && mm && accel && *reinterpret_cast<void **>(static_cast<uint8_t *>(mm)+0x10)==accel) {
+  *reinterpret_cast<uint64_t *>(static_cast<uint8_t *>(mm)+0x30)=g15UniMem64;
+  static_cast<IOService *>(accel)->setProperty("VRAM,totalMB",static_cast<unsigned long long>(g15UniMem64>>20),32);
+  ++g15UniMemAccelN[1];
+ }
+ IORegistryEntry::getRegistryRoot()->setProperty("G15UnifiedMemAccel",g15UniMemAccelN,sizeof(g15UniMemAccelN));
+ return ok;
+}
+__attribute__((noinline)) static void g15UniMemAccelBoot(KernelPatcher &patcher,size_t index,mach_vm_address_t address,size_t size) {
+ uint32_t mb=0;
+ if(!PE_parse_boot_argn("wexg15unimem",&mb,sizeof(mb)) || mb<=4095)return;
+ if(mb>8191)mb=8191;
+ static const uint8_t site[] {0x41,0x8B,0x4F,0x04,0x49,0x89,0x4E,0x30};
+ const char *sym="__ZN15IGMemoryManager4initEP16IntelAcceleratorRK18IntelSharedMemInfoRK14_stolenMemInfo";
+ auto fn=patcher.solveSymbol<mach_vm_address_t>(index,sym,address,size);patcher.clearError();
+ bool ok=fn==address+0xE580 && size>0xE5BE && !memcmp(reinterpret_cast<void *>(address+0xE5B6),site,sizeof(site));
+ if(ok) {
+  KernelPatcher::RouteRequest r(sym,g15MmInit,g15OrgMmInit);
+  ok=patcher.routeMultiple(index,&r,1,address,size);patcher.clearError();
+ }
+ if(ok)g15UniMem64=static_cast<uint64_t>(mb)<<20;
+ uint32_t pub=ok?mb:0;
+ IORegistryEntry::getRegistryRoot()->setProperty("G15UnifiedMem",&pub,sizeof(pub));
+}
+__attribute__((noinline)) static void g15AccelExtras(KernelPatcher &patcher,size_t index,mach_vm_address_t address,size_t size);
+
 __attribute__((noinline)) static void installTGLHangWakeFix(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size) {
     IORegistryEntry::getRegistryRoot()->setProperty("TGLHangWakeFixReady",installTGLHangWakeFixCore(patcher,index,address,size));
+}
+__attribute__((noinline)) static void g15AccelExtras(KernelPatcher &patcher,size_t index,mach_vm_address_t address,size_t size) {
+    installTGLHangWakeFix(patcher,index,address,size);
+    g15UniMemAccelBoot(patcher,index,address,size);
 }
 
 static bool installTGLHeapDepthResolve(KernelPatcher &patcher, KernelPatcher::KextInfo *graphics, size_t index, mach_vm_address_t address, size_t size) {
@@ -14665,7 +14707,7 @@ bool XE::processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_add
              IORegistryEntry::getRegistryRoot()->setProperty("TGLHangPreStopReady",ok);
              IORegistryEntry::getRegistryRoot()->setProperty("TGLSubmitHistoryReady",ok && tglSameTailEnabled);
             }
-            installTGLHangWakeFix(patcher,index,address,size);
+            g15AccelExtras(patcher,index,address,size);   // #298 + memoria acima de 4 GB
 
 			// r123: the TGL caller loops reset -> extra stamp -> one-second wait
 			// while IOAccel holds its recovery locks. A stopped consumer fills its
