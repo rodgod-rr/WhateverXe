@@ -4305,6 +4305,64 @@ static const uint32_t g15SemKickMs=1000,g15SemKickPeriod=250;
 struct G15SemKickEng {uint32_t base,acthd,stuckMs,det,kick,ok,lastCtl,lastAct;};
 static G15SemKickEng g15SemKickE[2]={{0x2000,0,0,0,0,0,0,0},{0x22000,0,0,0,0,0,0,0}};
 static uint32_t g15SemKickN[3];   // voltas, d3/sem_bar, sem_ack
+// G15 (09/12): captura do PPGTT na deteccao (hipotese 2 do hang do Vision, docs/engenharia/semaforo-stamps.md).
+// Contexto no motor: CCID (base+0x180, LRCA nos bits 31:12) -> GGTT (PTE em BAR+8 MB) -> imagem do contexto (estado dos
+// registradores na pagina 1: PDP0 UDW/LDW nos dwords 0x31/0x33 = PML4) -> passeio de 4 niveis ate 0x40001000 (slot 0 da
+// pagina de stamps; cada processo a recebe por IGAccelTask::initStampAndScratchPages, clone da tarefa mestre). Le tambem
+// o valor esperado no anel (MI_SEMAPHORE_WAIT perto do HEAD). Linha de base: o mesmo passeio num contexto que anda.
+// So leitura de memoria fisica (IOMemoryDescriptor) e da GGTT pela BAR; nao muda nada.
+static bool g15PhysRd(uint64_t pa,void *buf,uint32_t len) {
+ // so RAM: fora do primeiro MB, do buraco de MMIO abaixo de 4 GB e acima de 128 GB
+ if(!pa || pa<0x100000ULL || (pa>=0xC0000000ULL && pa<0x100000000ULL) || pa+len>0x2000000000ULL)return false;
+ auto *md=IOMemoryDescriptor::withPhysicalAddress(static_cast<IOPhysicalAddress>(pa),len,kIODirectionIn);
+ if(!md)return false;
+ const bool ok=md->readBytes(0,buf,len)==len; md->release(); return ok;
+}
+static uint64_t g15GgttPa(volatile uint8_t *b,uint32_t gva) {
+ const uint32_t lo=g15KR(b,0x800000+(gva>>12)*8),hi=g15KR(b,0x800000+(gva>>12)*8+4);
+ if(!(lo&1))return 0;
+ return ((static_cast<uint64_t>(hi)<<32|lo)&0x0000007FFFFFF000ULL)|(gva&0xFFF);
+}
+// devolve o endereco fisico de va pelo PML4 (0 se nao mapeado); niv = nivel onde parou
+static uint64_t g15PpgttPa(uint64_t pml4,uint64_t va,int *niv) {
+ uint64_t t=pml4&0x0000FFFFFFFFF000ULL,e=0;const int sh[4]={39,30,21,12};
+ for(int l=0;l<4;++l){
+  if(niv)*niv=l;
+  if(!g15PhysRd(t+((va>>sh[l])&511)*8,&e,8) || !(e&1))return 0;
+  if(l==1 && (e&0x80))return (e&0x000FFFFFC0000000ULL)|(va&0x3FFFFFFFULL);
+  if(l==2 && (e&0x80))return (e&0x000FFFFFFFE00000ULL)|(va&0x1FFFFFULL);
+  if(l==2 && (e&0x800)){ // PT de 64 KB
+   uint64_t p=0;const uint64_t pt=e&0x000FFFFFFFFFF000ULL;
+   if(!g15PhysRd(pt+(((va>>12)&511)&~15ULL)*8,&p,8) || !(p&1)){if(niv)*niv=3;return 0;}
+   if(niv)*niv=4;return (p&0x000FFFFFFFFF0000ULL)|(va&0xFFFFULL);
+  }
+  t=e&0x000FFFFFFFFFF000ULL;
+ }
+ if(niv)*niv=4;return t|(va&0xFFF);
+}
+struct G15SemCap {uint32_t ccid,pdpReg,waitVal,waitAddr,slotVal,niv;uint64_t pml4,pa;};
+static void g15SemCapture(volatile uint8_t *b,uint32_t base,bool lerAnel,G15SemCap &c) {
+ c={};c.ccid=g15KR(b,base+0x180);
+ if(!(c.ccid&1) || c.ccid==~0U)return;
+ const uint64_t img=g15GgttPa(b,(c.ccid&~0xFFFU)+0x1000);
+ uint32_t d[0x34];
+ if(!img || !g15PhysRd(img,d,sizeof(d)))return;
+ c.pdpReg=d[0x30];c.pml4=(static_cast<uint64_t>(d[0x31])<<32)|d[0x33];
+ if((c.pdpReg&0xFFFFF)!=((base+0x274)&0xFFFFF)){c.pml4=0;return;}   // imagem sem o PDP0_UDW onde esperado: nao passeia
+ int niv=0;c.pa=g15PpgttPa(c.pml4,0x40001000ULL,&niv);c.niv=static_cast<uint32_t>(niv);
+ if(c.pa)g15PhysRd(c.pa,&c.slotVal,4);
+ if(!lerAnel)return;
+ const uint32_t st=g15KR(b,base+0x38)&~0xFFFU,hd=g15KR(b,base+0x34)&0x1FFFFC,sz=((g15KR(b,base+0x3C)>>12)+1)*0x1000;
+ for(int o=-0x40;o<=0x20;o+=4){
+  const uint32_t off=(hd+sz+o)%sz,off1=(off+4)%sz,off2=(off+8)%sz;uint32_t w=0,v=0,a=0;
+  const uint64_t pw=g15GgttPa(b,st+off);
+  if(!pw || !g15PhysRd(pw,&w,4) || (w&0xFFBFFFFF)!=0x0E009002)continue;
+  const uint64_t pv=g15GgttPa(b,st+off1),pa2=g15GgttPa(b,st+off2);
+  if(pv)g15PhysRd(pv,&v,4); if(pa2)g15PhysRd(pa2,&a,4);
+  c.waitVal=v;c.waitAddr=a;
+ }
+}
+static G15SemCap g15SemCapHung[2],g15SemCapBase[2];static uint32_t g15SemCapN[2],g15SemCapBaseT;
 static void g15SemKickTimer(thread_call_param_t,thread_call_param_t) {
  ++g15SemKickN[0];
  volatile uint8_t *b=(g15SemKickMode>0)?g15KcrBar():nullptr;
@@ -4315,8 +4373,16 @@ static void g15SemKickTimer(thread_call_param_t,thread_call_param_t) {
    if(ctl!=~0U && (ctl&1) && (ctl&0x400) && act==e.acthd) e.stuckMs+=g15SemKickPeriod;
    else e.stuckMs=0;
    e.acthd=act;
+   const int ei=static_cast<int>(&e-g15SemKickE);
+   if(e.stuckMs==0 && ctl!=~0U && (ctl&1) && !(ctl&0x400) && (g15SemKickN[0]-g15SemCapBaseT)>=8) {
+    G15SemCap c;g15SemCapture(b,e.base,false,c);if(c.pa){g15SemCapBase[ei]=c;g15SemCapBaseT=g15SemKickN[0];}
+   }
    if(e.stuckMs<g15SemKickMs)continue;
    ++e.det;e.lastCtl=ctl;e.lastAct=act;e.stuckMs=0;
+   g15SemCapture(b,e.base,true,g15SemCapHung[ei]);++g15SemCapN[ei];
+   {const auto &h=g15SemCapHung[ei],&r=g15SemCapBase[ei];
+    SYSLOG("igfx","G15SemCap 0x%x ccid %08x pml4 %llx niv %u pa %llx slot %08x espera %08x@%08x | base ccid %08x pa %llx slot %08x",
+     e.base,h.ccid,h.pml4,h.niv,h.pa,h.slotVal,h.waitVal,h.waitAddr,r.ccid,r.pa,r.slotVal);}
    if(g15SemKickMode<2)continue;
    if(!g15KcrFw(b,true)){++g15SemKickN[2];g15KcrFw(b,false);continue;}
    const uint32_t c2=g15KR(b,e.base+0x3C);
@@ -4344,13 +4410,22 @@ static int g15SemKickSysctlInfo SYSCTL_HANDLER_ARGS {
  return SYSCTL_OUT(req,t,strlen(t)+1);
 }
 SYSCTL_PROC(_debug,OID_AUTO,g15semkick,CTLTYPE_INT|CTLFLAG_RW|CTLFLAG_LOCKED,nullptr,0,g15SemKickSysctl,"I","");
+static int g15SemCapSysctl SYSCTL_HANDLER_ARGS {
+ (void)arg1;(void)arg2;(void)oidp;char t[512];size_t n=0;const char *nm[2]={"RCS","BCS"};
+ for(int i=0;i<2;++i){const auto &h=g15SemCapHung[i],&r=g15SemCapBase[i];
+  n+=snprintf(t+n,sizeof(t)-n,"%s n %u | preso ccid %08x pdp %08x pml4 %llx niv %u pa %llx slot %08x espera %08x@%08x | base ccid %08x pml4 %llx pa %llx slot %08x\n",
+   nm[i],g15SemCapN[i],h.ccid,h.pdpReg,h.pml4,h.niv,h.pa,h.slotVal,h.waitVal,h.waitAddr,r.ccid,r.pml4,r.pa,r.slotVal);
+  if(n>=sizeof(t))break;}
+ return SYSCTL_OUT(req,t,strlen(t)+1);
+}
+SYSCTL_PROC(_debug,OID_AUTO,g15semkick_cap,CTLTYPE_STRING|CTLFLAG_RD|CTLFLAG_LOCKED,nullptr,0,g15SemCapSysctl,"A","");
 SYSCTL_PROC(_debug,OID_AUTO,g15semkick_info,CTLTYPE_STRING|CTLFLAG_RD|CTLFLAG_LOCKED,nullptr,0,g15SemKickSysctlInfo,"A","");
 __attribute__((noinline)) static void g15SemKickInit() {
  if(g15SemKickCall)return;
  if(checkKernelArgument("-wex-g15-nosemkick"))g15SemKickMode=0;
  g15SemKickCall=thread_call_allocate(g15SemKickTimer,nullptr);
  if(!g15SemKickCall)return;
- sysctl_register_oid(&sysctl__debug_g15semkick);sysctl_register_oid(&sysctl__debug_g15semkick_info);
+ sysctl_register_oid(&sysctl__debug_g15semkick);sysctl_register_oid(&sysctl__debug_g15semkick_info);sysctl_register_oid(&sysctl__debug_g15semkick_cap);
  uint64_t dl;clock_interval_to_deadline(60000,1000000,&dl);thread_call_enter_delayed(g15SemKickCall,dl);
 }
 static IOReturn g15MeProbeGated(OSObject *o,void *a0,void *,void *,void *) {
