@@ -4322,31 +4322,39 @@ static uint64_t g15GgttPa(volatile uint8_t *b,uint32_t gva) {
  if(!(lo&1))return 0;
  return ((static_cast<uint64_t>(hi)<<32|lo)&0x0000007FFFFFF000ULL)|(gva&0xFFF);
 }
-// devolve o endereco fisico de va pelo PML4 (0 se nao mapeado); niv = nivel onde parou
+// devolve o endereco fisico de va pelo PML4 (0 se nao mapeado); niv = nivel onde parou; g15SemPte = PTE final (atributos)
+static uint64_t g15SemPte=0;
 static uint64_t g15PpgttPa(uint64_t pml4,uint64_t va,int *niv) {
  uint64_t t=pml4&0x0000FFFFFFFFF000ULL,e=0;const int sh[4]={39,30,21,12};
  for(int l=0;l<4;++l){
   if(niv)*niv=l;
   if(!g15PhysRd(t+((va>>sh[l])&511)*8,&e,8) || !(e&1))return 0;
+  g15SemPte=e;
   if(l==1 && (e&0x80))return (e&0x000FFFFFC0000000ULL)|(va&0x3FFFFFFFULL);
   if(l==2 && (e&0x80))return (e&0x000FFFFFFFE00000ULL)|(va&0x1FFFFFULL);
   if(l==2 && (e&0x800)){ // PT de 64 KB
    uint64_t p=0;const uint64_t pt=e&0x000FFFFFFFFFF000ULL;
    if(!g15PhysRd(pt+(((va>>12)&511)&~15ULL)*8,&p,8) || !(p&1)){if(niv)*niv=3;return 0;}
-   if(niv)*niv=4;return (p&0x000FFFFFFFFF0000ULL)|(va&0xFFFFULL);
+   g15SemPte=p;if(niv)*niv=4;return (p&0x000FFFFFFFFF0000ULL)|(va&0xFFFFULL);
   }
   t=e&0x000FFFFFFFFFF000ULL;
  }
  if(niv)*niv=4;return t|(va&0xFFF);
 }
-struct G15SemCap {uint32_t ccid,pdpReg,waitVal,waitAddr,slotVal,niv;uint64_t pml4,pa;};
-static void g15SemCapture(volatile uint8_t *b,uint32_t base,bool lerAnel,G15SemCap &c) {
+struct G15SemCap {uint32_t ccid,pdpReg,waitVal,waitAddr,slotVal,niv;uint64_t pml4,pa,pte;};
+// debug.g15semcap (sem sudo): o que a amostragem periodica (~2 s, RCS rodando fora de espera) le, para o A/B do hang:
+//   bit 0 = registradores do contexto (PDP0/ELSQ) + passeio nas tabelas de paginas (NAO le a pagina de stamps)
+//   bit 1 = so o slot da pagina de stamps, no endereco fisico aprendido no primeiro passeio
+//   3 = os dois (padrao, igual ao teste sem hang de 09/12 13:28); 0 = nada (a captura na deteccao continua)
+static int g15SemCapMode=3;static uint64_t g15SemStampPa=0;static uint32_t g15SemStampVal=0,g15SemStampN=0;
+static void g15SemCapture(volatile uint8_t *b,uint32_t base,bool lerAnel,G15SemCap &c,bool lerSlot=true) {
  c={};c.ccid=g15KR(b,base+0x510);            // ELSQ (descritor do ultimo envio; LRCA nos bits 31:12); CCID nao vale com o GuC
  c.pdpReg=g15KR(b,base+0x274);const uint32_t lo=g15KR(b,base+0x270);   // PDP0 do contexto carregado = PML4
  if(c.pdpReg==~0U || lo==~0U || (lo&0xFFF) || !(c.pdpReg|lo))return;
  c.pml4=(static_cast<uint64_t>(c.pdpReg)<<32)|lo;
- int niv=0;c.pa=g15PpgttPa(c.pml4,0x40001000ULL,&niv);c.niv=static_cast<uint32_t>(niv);
- if(c.pa)g15PhysRd(c.pa,&c.slotVal,4);
+ int niv=0;g15SemPte=0;c.pa=g15PpgttPa(c.pml4,0x40001000ULL,&niv);c.niv=static_cast<uint32_t>(niv);c.pte=g15SemPte;
+ if(c.pa && !g15SemStampPa)g15SemStampPa=c.pa;
+ if(c.pa && lerSlot)g15PhysRd(c.pa,&c.slotVal,4);
  if(!lerAnel)return;
  const uint32_t st=g15KR(b,base+0x38)&~0xFFFU,hd=g15KR(b,base+0x34)&0x1FFFFC,sz=((g15KR(b,base+0x3C)>>12)+1)*0x1000;
  for(int o=-0x40;o<=0x20;o+=4){
@@ -4371,7 +4379,12 @@ static void g15SemKickTimer(thread_call_param_t,thread_call_param_t) {
    e.acthd=act;
    const int ei=static_cast<int>(&e-g15SemKickE);
    if(e.stuckMs==0 && ctl!=~0U && (ctl&1) && !(ctl&0x400) && (g15SemKickN[0]-g15SemCapBaseT)>=8) {
-    G15SemCap c;g15SemCapture(b,e.base,false,c);if(c.pa){g15SemCapBase[ei]=c;g15SemCapBaseT=g15SemKickN[0];}
+    bool feito=false;
+    if((g15SemCapMode&1) || !g15SemStampPa) {   // sem endereco aprendido ainda: um passeio, mesmo no modo 2
+     G15SemCap c;g15SemCapture(b,e.base,false,c,false);if(c.pa){g15SemCapBase[ei]=c;feito=true;}
+    }
+    if((g15SemCapMode&2) && g15SemStampPa && g15PhysRd(g15SemStampPa,&g15SemStampVal,4)){++g15SemStampN;feito=true;}
+    if(feito)g15SemCapBaseT=g15SemKickN[0];
    }
    if(e.stuckMs<g15SemKickMs)continue;
    ++e.det;e.lastCtl=ctl;e.lastAct=act;e.stuckMs=0;
@@ -4405,13 +4418,20 @@ static int g15SemKickSysctlInfo SYSCTL_HANDLER_ARGS {
   g15SemKickMode,g15SemKickN[0],g15SemKickN[1],g15SemKickN[2],r.det,r.kick,r.ok,r.lastCtl,r.lastAct,c.det,c.kick,c.ok,c.lastCtl,c.lastAct);
  return SYSCTL_OUT(req,t,strlen(t)+1);
 }
-SYSCTL_PROC(_debug,OID_AUTO,g15semkick,CTLTYPE_INT|CTLFLAG_RW|CTLFLAG_LOCKED,nullptr,0,g15SemKickSysctl,"I","");
+static int g15SemCapModeSysctl SYSCTL_HANDLER_ARGS {
+ (void)arg1;(void)arg2;(void)oidp;
+ if(req->newptr){int a=0;const int e=SYSCTL_IN(req,&a,sizeof(a));if(e)return e;if(a>=0 && a<=3)g15SemCapMode=a;}
+ return SYSCTL_OUT(req,&g15SemCapMode,sizeof(g15SemCapMode));
+}
+SYSCTL_PROC(_debug,OID_AUTO,g15semcap,CTLTYPE_INT|CTLFLAG_RW|CTLFLAG_ANYBODY|CTLFLAG_LOCKED,nullptr,0,g15SemCapModeSysctl,"I","");
+SYSCTL_PROC(_debug,OID_AUTO,g15semkick,CTLTYPE_INT|CTLFLAG_RW|CTLFLAG_ANYBODY|CTLFLAG_LOCKED,nullptr,0,g15SemKickSysctl,"I","");
 static int g15SemCapSysctl SYSCTL_HANDLER_ARGS {
- (void)arg1;(void)arg2;(void)oidp;char t[512];size_t n=0;const char *nm[2]={"RCS","BCS"};
+ (void)arg1;(void)arg2;(void)oidp;char t[768];size_t n=0;const char *nm[2]={"RCS","BCS"};
  for(int i=0;i<2;++i){const auto &h=g15SemCapHung[i],&r=g15SemCapBase[i];
-  n+=snprintf(t+n,sizeof(t)-n,"%s n %u | preso ccid %08x pdp %08x pml4 %llx niv %u pa %llx slot %08x espera %08x@%08x | base ccid %08x pml4 %llx pa %llx slot %08x\n",
-   nm[i],g15SemCapN[i],h.ccid,h.pdpReg,h.pml4,h.niv,h.pa,h.slotVal,h.waitVal,h.waitAddr,r.ccid,r.pml4,r.pa,r.slotVal);
+  n+=snprintf(t+n,sizeof(t)-n,"%s n %u | preso ccid %08x pml4 %llx niv %u pa %llx pte %llx slot %08x espera %08x@%08x | base ccid %08x pml4 %llx pa %llx pte %llx slot %08x\n",
+   nm[i],g15SemCapN[i],h.ccid,h.pml4,h.niv,h.pa,h.pte,h.slotVal,h.waitVal,h.waitAddr,r.ccid,r.pml4,r.pa,r.pte,r.slotVal);
   if(n>=sizeof(t))break;}
+ if(n<sizeof(t))snprintf(t+n,sizeof(t)-n,"semcap %d | stamp pa %llx leituras %u ultimo %08x\n",g15SemCapMode,g15SemStampPa,g15SemStampN,g15SemStampVal);
  return SYSCTL_OUT(req,t,strlen(t)+1);
 }
 SYSCTL_PROC(_debug,OID_AUTO,g15semkick_cap,CTLTYPE_STRING|CTLFLAG_RD|CTLFLAG_LOCKED,nullptr,0,g15SemCapSysctl,"A","");
@@ -4421,7 +4441,7 @@ __attribute__((noinline)) static void g15SemKickInit() {
  if(checkKernelArgument("-wex-g15-nosemkick"))g15SemKickMode=0;
  g15SemKickCall=thread_call_allocate(g15SemKickTimer,nullptr);
  if(!g15SemKickCall)return;
- sysctl_register_oid(&sysctl__debug_g15semkick);sysctl_register_oid(&sysctl__debug_g15semkick_info);sysctl_register_oid(&sysctl__debug_g15semkick_cap);
+ sysctl_register_oid(&sysctl__debug_g15semkick);sysctl_register_oid(&sysctl__debug_g15semkick_info);sysctl_register_oid(&sysctl__debug_g15semkick_cap);sysctl_register_oid(&sysctl__debug_g15semcap);
  uint64_t dl;clock_interval_to_deadline(60000,1000000,&dl);thread_call_enter_delayed(g15SemKickCall,dl);
 }
 static IOReturn g15MeProbeGated(OSObject *o,void *a0,void *,void *,void *) {
