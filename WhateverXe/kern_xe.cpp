@@ -4306,8 +4306,7 @@ struct G15SemKickEng {uint32_t base,acthd,stuckMs,det,kick,ok,lastCtl,lastAct;};
 static G15SemKickEng g15SemKickE[2]={{0x2000,0,0,0,0,0,0,0},{0x22000,0,0,0,0,0,0,0}};
 static uint32_t g15SemKickN[3];   // voltas, d3/sem_bar, sem_ack
 // G15 (09/12): captura do PPGTT na deteccao (hipotese 2 do hang do Vision, docs/engenharia/semaforo-stamps.md).
-// Contexto no motor: CCID (base+0x180, LRCA nos bits 31:12) -> GGTT (PTE em BAR+8 MB) -> imagem do contexto (estado dos
-// registradores na pagina 1: PDP0 UDW/LDW nos dwords 0x31/0x33 = PML4) -> passeio de 4 niveis ate 0x40001000 (slot 0 da
+// Contexto no motor: PDP0 (base+0x274/0x270, do contexto carregado) = PML4 (lido na maquina: 0x3_94af8000) -> passeio de 4 niveis ate 0x40001000 (slot 0 da
 // pagina de stamps; cada processo a recebe por IGAccelTask::initStampAndScratchPages, clone da tarefa mestre). Le tambem
 // o valor esperado no anel (MI_SEMAPHORE_WAIT perto do HEAD). Linha de base: o mesmo passeio num contexto que anda.
 // So leitura de memoria fisica (IOMemoryDescriptor) e da GGTT pela BAR; nao muda nada.
@@ -4342,13 +4341,10 @@ static uint64_t g15PpgttPa(uint64_t pml4,uint64_t va,int *niv) {
 }
 struct G15SemCap {uint32_t ccid,pdpReg,waitVal,waitAddr,slotVal,niv;uint64_t pml4,pa;};
 static void g15SemCapture(volatile uint8_t *b,uint32_t base,bool lerAnel,G15SemCap &c) {
- c={};c.ccid=g15KR(b,base+0x180);
- if(!(c.ccid&1) || c.ccid==~0U)return;
- const uint64_t img=g15GgttPa(b,(c.ccid&~0xFFFU)+0x1000);
- uint32_t d[0x34];
- if(!img || !g15PhysRd(img,d,sizeof(d)))return;
- c.pdpReg=d[0x30];c.pml4=(static_cast<uint64_t>(d[0x31])<<32)|d[0x33];
- if((c.pdpReg&0xFFFFF)!=((base+0x274)&0xFFFFF)){c.pml4=0;return;}   // imagem sem o PDP0_UDW onde esperado: nao passeia
+ c={};c.ccid=g15KR(b,base+0x510);            // ELSQ (descritor do ultimo envio; LRCA nos bits 31:12); CCID nao vale com o GuC
+ c.pdpReg=g15KR(b,base+0x274);const uint32_t lo=g15KR(b,base+0x270);   // PDP0 do contexto carregado = PML4
+ if(c.pdpReg==~0U || lo==~0U || (lo&0xFFF) || !(c.pdpReg|lo))return;
+ c.pml4=(static_cast<uint64_t>(c.pdpReg)<<32)|lo;
  int niv=0;c.pa=g15PpgttPa(c.pml4,0x40001000ULL,&niv);c.niv=static_cast<uint32_t>(niv);
  if(c.pa)g15PhysRd(c.pa,&c.slotVal,4);
  if(!lerAnel)return;
