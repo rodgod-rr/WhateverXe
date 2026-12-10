@@ -17453,11 +17453,14 @@ bool XE::wrapTGLAcceleratorStart(IOService *that, IOService *provider) {
 		if (!checkKernelArgument("-disablegfxfirmware")) {
 			auto dev=OSDynamicCast(OSDictionary,that->getProperty("Development"));
 			auto copy=dev ? OSDictionary::withDictionary(dev) : nullptr;
-			auto num=OSNumber::withNumber(4ULL,32);
+			// G15 (10/12, passo 2 do plano de 09/12): -xeguc-modo3 pede o escalonador 3 (IGGuC, o padrao do TGL) em vez do 4;
+			// o XeGuC troca a carga do firmware da Apple pelo GuC 70 (IGGuC::loadBinary -> IGHardwareGuC::withOptions).
+			const bool modo3=checkKernelArgument("-xeguc-modo3");
+			auto num=OSNumber::withNumber(modo3?3ULL:4ULL,32);
 			if (copy && num) {
 				copy->setObject("GraphicsSchedulerSelect",num);
 				that->setProperty("Development",copy);
-				state="Requested";
+				state=modo3?"Requested3":"Requested";
 			} else state="NoDevelopment";
 			OSSafeReleaseNULL(num);OSSafeReleaseNULL(copy);
 		}
