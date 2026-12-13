@@ -617,7 +617,9 @@ static bool tglCPSPrepare(void *owner) {
  // G15 GuC 70 v8h22 (03/12): CS_CHICKEN1 0x2580, nivel de preempcao GPGPU = THREAD GROUP (campo mascarado bits 2:1 = 01),
  // como o i915 gen12_ctx_workarounds_init (WaDisableGPGPUMidThreadPreemption:gen12) e o Xe (GRAPHICS 1200-1210). Com 0x20E0[14]
  // o nivel vem do contexto; o compute roda no RCS (CCS desligado) e o GuC preempta. -wex-g15-guc70-no2580 tira.
- if(g15Guc70On && !checkKernelArgument("-wex-g15-guc70-no2580")){batch[nb++]=0x2580;batch[nb++]=0x00060002;g15Cs2580=true;}
+ // G15 modo 3 v15 (12/12): -wex-g15-gpgpu-cmd = nivel de COMANDO (bits 2:1 = 10, 0x00060004): o GuC so preempta o compute
+ // entre comandos, nunca no meio de um GPGPU_WALKER (teste da causa 3 do CAT do #239: 0x20E4=2 nos CAT do modo 3).
+ if(g15Guc70On && !checkKernelArgument("-wex-g15-guc70-no2580")){batch[nb++]=0x2580;batch[nb++]=checkKernelArgument("-wex-g15-gpgpu-cmd")?0x00060004:0x00060002;g15Cs2580=true;}
  if(!checkKernelArgument("-wex-g15-ctxwa-off")) {
   batch[nb++]=0xE18C;batch[nb++]=0x80008000;
   if(!checkKernelArgument("-wex-g15-ctxwa-e18c")) {
